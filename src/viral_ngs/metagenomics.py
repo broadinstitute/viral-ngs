@@ -1377,71 +1377,63 @@ def taxlevel_plurality(summary_file, tax_heading, out_report, min_reads):
 
 __commands__.append(('taxlevel_plurality', parser_kraken_taxlevel_plurality))
 
-def parser_kallisto_extract(parser=argparse.ArgumentParser()):
-    """Argument parser for the kallisto extract command.
+def _add_kallisto_assignment_args(parser):
+    parser.add_argument('in_bam', help='The same unaligned reads (BAM or FASTQ) given to metagenomics kallisto.')
+    parser.add_argument('--bus', required=True, help='Path to output.bus from metagenomics kallisto --out_dir.')
+    parser.add_argument('--ecmap', required=True, help='Path to matrix.ec from metagenomics kallisto --out_dir.')
+    parser.add_argument('--txnames', required=True, help='Path to transcripts.txt from metagenomics kallisto --out_dir.')
+    parser.add_argument('--read-order', dest='read_order', required=True, help='Path to read_order.json from metagenomics kallisto --out_dir.')
+    parser.add_argument('--h5ad', required=True, help='Path to adata.h5ad from metagenomics kallisto --out_dir.')
+    parser.add_argument('--t2g', required=True, help='Transcript to gene mapping file used by metagenomics kallisto.')
+    parser.add_argument('--threshold', type=int, default=1, help='Minimum count for a target to be included (default: %(default)s).')
 
-    Args:
-        parser (argparse.ArgumentParser): Argument parser instance. Defaults to argparse.ArgumentParser().
-
-    Returns:
-        argparse.ArgumentParser: The parser with arguments added.
-    """
-    parser.add_argument('in_bam', help='Input unaligned reads, BAM format.')
-    parser.add_argument('--index', help='kallisto index file.')
-    parser.add_argument('--t2g', help='Transcript to gene mapping file.')
-    parser.add_argument('--out_dir', dest='out_dir', help='Output directory (default: kallisto_out)', default='kallisto_out')
-    parser.add_argument('--protein', action='store_true', help='True if sequence contains amino acids (default: False).')
-    parser.add_argument('--targets', help='Comma-separated list of target sequences to extract from input sequences.', default=None)
-    parser.add_argument('--h5ad', help='Path to the exposed adata.h5ad from a prior metagenomics kallisto count run. Used only when --targets is omitted to derive raw DB hit IDs to extract.', default=None)
-    parser.add_argument('--threshold', type=int, help='Minimum count threshold for target IDs derived from --h5ad. Only used when --targets is omitted; default: %(default)s.', default=1)
+def parser_kallisto_read_summary(parser=argparse.ArgumentParser()):
+    """Argument parser for the kallisto_read_summary command."""
+    _add_kallisto_assignment_args(parser)
+    parser.add_argument('--out_dir', dest='out_dir', default='kallisto_summary', help='Output directory (default: %(default)s).')
     parser.add_argument('--sample-id', dest='sample_id', help='Sample identifier to write in summary.tsv. Defaults to the input basename.')
     parser.add_argument('--id-to-tax-map', dest='id_to_tax_map', help='Optional ID to taxonomy mapping CSV/TSV file.')
     parser.add_argument('--taxonomy-level', choices=['highest', 'deepest'], default='highest', help='Taxonomy name to report from --id-to-tax-map (default: %(default)s).')
-    cmd.common_args(parser, (('threads', None), ('loglevel', None), ('version', None), ('tmp_dir', None)))
+    cmd.common_args(parser, (('loglevel', None), ('version', None), ('tmp_dir', None)))
+    cmd.attach_main(parser, kallisto_read_summary, split_args=True)
+    return parser
+def kallisto_read_summary(in_bam, bus, ecmap, txnames, read_order, h5ad, t2g, out_dir='kallisto_summary', threshold=1, sample_id=None, id_to_tax_map=None, taxonomy_level='highest'):
+    """Write summary.tsv and read_hits.tsv from a prior kallisto count run without re-aligning."""
+    kallisto.Kallisto().read_summary(
+        in_bam,
+        bus,
+        ecmap,
+        txnames,
+        read_order,
+        h5ad,
+        t2g,
+        out_dir,
+        sample_name=sample_id,
+        threshold=threshold,
+        id_to_tax_map=id_to_tax_map,
+        taxonomy_level=taxonomy_level,
+    )
+__commands__.append(('kallisto_read_summary', parser_kallisto_read_summary))
+
+def parser_kallisto_extract(parser=argparse.ArgumentParser()):
+    """Argument parser for the kallisto_extract command."""
+    _add_kallisto_assignment_args(parser)
+    parser.add_argument('--out_dir', dest='out_dir', default='kallisto_extract', help='Output directory (default: %(default)s).')
+    cmd.common_args(parser, (('loglevel', None), ('version', None), ('tmp_dir', None)))
     cmd.attach_main(parser, kallisto_extract, split_args=True)
     return parser
-def kallisto_extract(in_bam, index, t2g, targets, protein=False, out_dir=None, h5ad=None, threads=None, threshold=None, sample_id=None, id_to_tax_map=None, taxonomy_level='highest'):
-    """Runs kallisto extract on the input BAM file.
-
-    Args:
-        in_bam (str): Input BAM file.
-        index (str): Path to the kallisto index file.
-        t2g (str): Path to the transcript-to-gene mapping file.
-        targets (str): Comma-separated list of target sequences to extract.
-        protein (bool): True if sequence contains amino acids. Defaults to False.
-        out_dir (str): Output directory. Defaults to None.
-        h5ad (str): Path to the exposed adata.h5ad from a prior kallisto count run. Used only when targets is not provided.
-        threshold (int, optional): Minimum count threshold for target IDs derived from h5ad. Defaults to 1.
-        sample_id (str, optional): Sample identifier to write in summary.tsv. Defaults to None.
-        id_to_tax_map (str, optional): ID to taxonomy mapping CSV/TSV. Defaults to None.
-        taxonomy_level (str): Taxonomy name to report from the mapping. Defaults to highest.
-        threads (int, optional): Number of threads to use. Defaults to None.
-    """
-    assert out_dir, ('Output directory must be specified.')
-
-    kallisto_tool = kallisto.Kallisto()
-    
-    target_ids = [target.strip() for target in targets.split(',') if target.strip()] if targets else []
-    if not target_ids or len(target_ids) == 0:
-        if not h5ad:
-            raise ValueError('No targets specified for extraction and no h5ad provided.')
-        log.warning('No targets specified for extraction. Trying to extract IDs from h5ad.')
-        target_ids = kallisto_tool.extract_hit_ids_from_h5ad(h5ad, threshold=threshold)
-        log.info("Target IDs extracted from h5ad: {}".format(target_ids))
-        if len(target_ids) == 0:
-            log.info("No target IDs found in h5ad; writing empty extract outputs.")
-
-    kallisto_tool.extract(
-        in_bam=in_bam,
-        index_file=index,
-        target_ids=target_ids,
-        out_dir=out_dir,
-        t2g_file=t2g,
-        protein=protein,
-        num_threads=threads,
-        sample_name=sample_id,
-        id_to_tax_map=id_to_tax_map,
-        taxonomy_level=taxonomy_level
+def kallisto_extract(in_bam, bus, ecmap, txnames, read_order, h5ad, t2g, out_dir='kallisto_extract', threshold=1):
+    """Write per-target gzipped FASTQs from a prior kallisto count run without re-aligning."""
+    kallisto.Kallisto().extract(
+        in_bam,
+        bus,
+        ecmap,
+        txnames,
+        read_order,
+        h5ad,
+        t2g,
+        out_dir,
+        threshold=threshold,
     )
 __commands__.append(('kallisto_extract', parser_kallisto_extract))
 

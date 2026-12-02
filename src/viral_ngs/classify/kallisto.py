@@ -3,19 +3,26 @@ Kallisto/kb-python classification tool.
 
 This wrapper exposes viral-ngs kallisto commands while using kb-python's `kb`
 CLI to orchestrate kallisto and bustools. Count outputs include a long-form
-collapsed hit table (`counts.tsv`) and the kb-generated h5ad needed by
-`kb extract`; extract outputs include the downstream read summary (`summary.tsv`).
+collapsed hit table (`counts.tsv`), the kb-generated h5ad (`adata.h5ad`), and
+kb's alignment files (`output.bus`, `matrix.ec`, `transcripts.txt`) with read
+numbers (`read_order.json`). `read_summary` and `extract` build the downstream
+read summary TSVs and per-target read FASTQs from those files without
+re-aligning.
 '''
+import contextlib
 import csv
-import gzip
 import glob
+import gzip
+import hashlib
 import itertools
 import json
 import logging
 import os
 import os.path
+import re
 import shutil
 import subprocess
+import tempfile
 
 import anndata
 import numpy as np
@@ -29,13 +36,18 @@ from builtins import super
 
 log = logging.getLogger(__name__)
 _FASTQ_SUFFIXES = ('.fastq', '.fq', '.fastq.gz', '.fq.gz')
+_FASTQ_WS_RE = re.compile(r'\s')
 
 class Kallisto(core.Tool):
     """Run kallisto workflows through kb-python and normalize public outputs."""
 
-    SUBCOMMANDS = ['count', 'ref', 'extract']
+    SUBCOMMANDS = ['count', 'ref']
     COUNTS_TSV = 'counts.tsv'
     H5AD = 'adata.h5ad'
+    BUS_FILE = 'output.bus'
+    ECMAP_FILE = 'matrix.ec'
+    TXNAMES_FILE = 'transcripts.txt'
+    READ_ORDER_JSON = 'read_order.json'
     READ_HITS_TSV = 'read_hits.tsv'
     SUMMARY_TSV = 'summary.tsv'
     COUNTS_HEADER = ('sample_id', 'db_hit_id', 'count')
@@ -171,6 +183,7 @@ class Kallisto(core.Tool):
           num_threads: number of threads to use
           sample_name: sample name to use in counts.tsv
         """
+        record_read_numbers = (parity == 'single' and technology == 'bulk')
         opts = {
             '-i': index_file,
             '-g': t2g_file,
@@ -182,6 +195,8 @@ class Kallisto(core.Tool):
         if technology:
             opts['-x'] = technology
         opts['--h5ad'] = None
+        if record_read_numbers:
+            opts['--num'] = None
         if loom:
             opts['--loom'] = None
         if protein:
@@ -191,146 +206,335 @@ class Kallisto(core.Tool):
             raise FileNotFoundError(in_bam)
 
         sample_name = sample_name or self._sample_name_from_input(in_bam)
-        if self._is_fastq(in_bam):
-            self.execute('kb count', out_dir, args=[in_bam], options=opts)
-        else:
-            if samtools.SamtoolsTool().isEmpty(in_bam):
-                self._write_empty_count_outputs(out_dir, sample_name)
-                return
+        if not self._is_fastq(in_bam) and samtools.SamtoolsTool().isEmpty(in_bam):
+            self._write_empty_count_outputs(out_dir, sample_name)
+            self._write_empty_read_assignments(out_dir, parity=parity, technology=technology)
+            return
 
-            tmp_fastq1 = file.mkstempfname('.1.fastq')
-            tmp_fastq2 = file.mkstempfname('.2.fastq')
-            tmp_fastq3 = file.mkstempfname('.s.fastq')
-            tmp_interleaved = None
-            try:
-                # Do not convert this to samtools bam2fq unless we can figure out how to replicate
-                # the clipping functionality of Picard SamToFastq
-                picard_tool = picard.SamToFastqTool()
-                picard_opts = {
-                    'CLIPPING_ATTRIBUTE': picard.SamToFastqTool.illumina_clipping_attribute,
-                    'CLIPPING_ACTION': 'X'
-                }
-                picard_tool.execute(in_bam, tmp_fastq1, tmp_fastq2, outFastq0=tmp_fastq3,
-                            picardOptions=picard.PicardTools.dict_to_picard_opts(picard_opts),
-                            JVMmemory=picard_tool.jvmMemDefault)
-
-                # Detect if input bam was paired by checking fastq 2
-                if os.path.getsize(tmp_fastq2) < os.path.getsize(tmp_fastq3):
-                    self.execute('kb count', out_dir, args=[tmp_fastq3], options=opts)
-                else:
-                    tmp_interleaved = file.mkstempfname('.interleaved.fastq')
-                    with open(tmp_fastq1, 'rb') as fastq1, open(tmp_fastq2, 'rb') as fastq2, open(tmp_interleaved, 'wb') as interleaved:
-                        while True:
-                            read1 = [fastq1.readline() for _ in range(4)]
-                            if not read1[0]:
-                                break
-                            if any(line == b'' for line in read1[1:]):
-                                raise ValueError("Unexpected end of read 1 FASTQ while interleaving paired data")
-                            read2 = [fastq2.readline() for _ in range(4)]
-                            if any(line == b'' for line in read2):
-                                raise ValueError("Unexpected end of read 2 FASTQ while interleaving paired data")
-                            interleaved.writelines(read1)
-                            interleaved.writelines(read2)
-                        if fastq2.readline():
-                            raise ValueError("Read 2 FASTQ contains extra data after interleaving paired data")
-
-                    self.execute('kb count', out_dir, args=[tmp_interleaved], options=opts)
-            finally:
-                for path in (tmp_fastq1, tmp_fastq2, tmp_fastq3, tmp_interleaved):
-                    if path and os.path.exists(path):
-                        try:
-                            os.unlink(path)
-                        except OSError as e:
-                            log.warning("Failed to delete temporary file %s: %s", path, e)
+        with self._count_fastq(in_bam) as count_fastq:
+            self.execute('kb count', out_dir, args=[count_fastq], options=opts)
+            reads_bytes = os.path.getsize(count_fastq)
+            reads_sha256 = self._sha256_file(count_fastq)
 
         self._finalize_count_outputs(out_dir, sample_name)
-        
-    def extract(self, in_bam, index_file, target_ids, out_dir, t2g_file, protein=False, num_threads=None, sample_name=None, id_to_tax_map=None, taxonomy_level='highest'):
-        """Extracts reads mapping to target ids from input reads (bam)
-        
-        Args:
-          in_bam: unaligned read to extract reads from (FASTQ or BAM)
-          index_file: kallisto index file
-          out_dir: output directory
-          t2g_file: transcript to gene mapping file
-          protein: ref_fasta file contains amino acid sequences
-          target_ids: list of target ids to extract
-          num_threads: number of threads to use
-          sample_name: sample name to use in summary.tsv
-          id_to_tax_map: optional mapping from target IDs to taxonomy lineage
-          taxonomy_level: taxonomy name to report from the mapping, one of highest or deepest
-        """
-        target_ids = [target_id for target_id in (target_ids or []) if target_id]
-        opts = {
-            '-i': index_file,
-            '-g': t2g_file,
-            '-ts': target_ids,  # Pass as list for multi-value option
-            '-t': misc.sanitize_thread_count(num_threads)
-        }
-        if protein:
-            opts['--aa'] = None
+        self._write_read_order(
+            out_dir,
+            read_numbers=record_read_numbers,
+            parity=parity,
+            technology=technology,
+            reads_bytes=reads_bytes,
+            reads_sha256=reads_sha256,
+        )
 
+    @contextlib.contextmanager
+    def _count_fastq(self, in_bam):
+        """Yield the single FASTQ that kb count aligns for in_bam (in_bam itself when it is FASTQ); delete temp files on exit."""
+        if self._is_fastq(in_bam):
+            yield in_bam
+            return
+
+        tmp_fastq1 = file.mkstempfname('.1.fastq')
+        tmp_fastq2 = file.mkstempfname('.2.fastq')
+        tmp_fastq3 = file.mkstempfname('.s.fastq')
+        tmp_interleaved = None
+        try:
+            # Do not convert this to samtools bam2fq unless we can figure out how to replicate
+            # the clipping functionality of Picard SamToFastq
+            picard_tool = picard.SamToFastqTool()
+            picard_opts = {
+                'CLIPPING_ATTRIBUTE': picard.SamToFastqTool.illumina_clipping_attribute,
+                'CLIPPING_ACTION': 'X'
+            }
+            picard_tool.execute(
+                in_bam,
+                tmp_fastq1,
+                tmp_fastq2,
+                outFastq0=tmp_fastq3,
+                picardOptions=picard.PicardTools.dict_to_picard_opts(picard_opts),
+                JVMmemory=picard_tool.jvmMemDefault,
+            )
+
+            # Detect if input bam was paired by checking fastq 2
+            if os.path.getsize(tmp_fastq2) < os.path.getsize(tmp_fastq3):
+                yield tmp_fastq3
+            else:
+                tmp_interleaved = file.mkstempfname('.interleaved.fastq')
+                with open(tmp_fastq1, 'rb') as fastq1, open(tmp_fastq2, 'rb') as fastq2, open(tmp_interleaved, 'wb') as interleaved:
+                    while True:
+                        read1 = [fastq1.readline() for _ in range(4)]
+                        if not read1[0]:
+                            break
+                        if any(line == b'' for line in read1[1:]):
+                            raise ValueError("Unexpected end of read 1 FASTQ while interleaving paired data")
+                        read2 = [fastq2.readline() for _ in range(4)]
+                        if any(line == b'' for line in read2):
+                            raise ValueError("Unexpected end of read 2 FASTQ while interleaving paired data")
+                        interleaved.writelines(read1)
+                        interleaved.writelines(read2)
+                    if fastq2.readline():
+                        raise ValueError("Read 2 FASTQ contains extra data after interleaving paired data")
+
+                yield tmp_interleaved
+        finally:
+            for path in (tmp_fastq1, tmp_fastq2, tmp_fastq3, tmp_interleaved):
+                if path and os.path.exists(path):
+                    try:
+                        os.unlink(path)
+                    except OSError as e:
+                        log.warning("Failed to delete temporary file %s: %s", path, e)
+
+    @staticmethod
+    def _sha256_file(path):
+        """Hex SHA-256 of a file's bytes, read in 1 MiB chunks."""
+        digest = hashlib.sha256()
+        with open(path, 'rb') as inf:
+            while True:
+                chunk = inf.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def _write_read_order(self, out_dir, read_numbers, parity, technology, reads_bytes, reads_sha256, empty=False):
+        file.mkdir_p(out_dir)
+        payload = {
+            'empty': empty,
+            'parity': parity,
+            'read_numbers': read_numbers,
+            'reads_bytes': reads_bytes,
+            'reads_sha256': reads_sha256,
+            'technology': technology,
+        }
+        with open(os.path.join(out_dir, self.READ_ORDER_JSON), 'w') as outf:
+            json.dump(payload, outf, indent=2, sort_keys=True)
+
+    def _write_empty_read_assignments(self, out_dir, parity, technology):
+        file.mkdir_p(out_dir)
+        for filename in (self.BUS_FILE, self.ECMAP_FILE, self.TXNAMES_FILE):
+            with open(os.path.join(out_dir, filename), 'wb'):
+                pass
+        self._write_read_order(
+            out_dir,
+            read_numbers=False,
+            parity=parity,
+            technology=technology,
+            reads_bytes=0,
+            reads_sha256='',
+            empty=True,
+        )
+
+    @staticmethod
+    def _single_target_ecs(ecmap_path, txnames_path, t2g_path, targets):
+        """Return {ec_id (int): target} for ECs whose transcripts map to exactly one t2g target that is in targets."""
+        with open(txnames_path, 'r') as inf:
+            transcripts = inf.read().splitlines()
+
+        tx_targets = {}
+        with open(t2g_path, 'r') as inf:
+            for lineno, line in enumerate(inf, 1):
+                parts = line.split('\t')
+                if len(parts) < 2:
+                    raise ValueError(
+                        f"Malformed t2g line {lineno} in {t2g_path}: expected at least 2 tab-separated columns"
+                    )
+                tx_targets.setdefault(parts[0], set()).add(parts[1].rstrip('\r\n'))
+
+        ec_targets = {}
+        n_transcripts = len(transcripts)
+        with open(ecmap_path, 'r') as inf:
+            for line in inf:
+                line = line.strip()
+                if not line:
+                    continue
+                ec_str, tx_indices_str = line.split('\t')
+                ec_target_set = set()
+                for tx_idx_str in tx_indices_str.split(','):
+                    if not tx_idx_str:
+                        continue
+                    tx_idx = int(tx_idx_str)
+                    if tx_idx < 0 or tx_idx >= n_transcripts:
+                        raise ValueError(
+                            f"matrix.ec references transcript index {tx_idx} but {txnames_path} lists {n_transcripts}"
+                        )
+                    ec_target_set.update(tx_targets.get(transcripts[tx_idx], ()))
+                if len(ec_target_set) == 1:
+                    target = next(iter(ec_target_set))
+                    if target in targets:
+                        ec_targets[int(ec_str)] = target
+
+        return ec_targets
+
+    @staticmethod
+    def _bustools_path():
+        from kb_python.utils import get_bustools_binary_path  # lazy: kb_python is absent from the arm64 image
+        return get_bustools_binary_path()
+
+    @classmethod
+    def _read_numbers_by_target(cls, bus_path, ec_targets):
+        """Return {target: ascending read numbers} for BUS records whose EC is in ec_targets."""
+        if not ec_targets:
+            return {}
+        cmd = [cls._bustools_path(), 'text', '-f', '-p', bus_path]
+        read_numbers = {}
+        seen = set()
+        with tempfile.TemporaryFile(mode='w+') as stderr_file:
+            process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=stderr_file, text=True)
+            try:
+                for line in process.stdout:
+                    line = line.rstrip('\r\n')
+                    if not line:
+                        continue
+                    barcode, umi, ec, count, flags = line.split('\t')
+                    target = ec_targets.get(int(ec))
+                    if target is None:
+                        continue
+                    read_num = int(flags)
+                    if read_num in seen:
+                        raise ValueError(f"Read number {read_num} appears in more than one record of {bus_path}")
+                    seen.add(read_num)
+                    read_numbers.setdefault(target, []).append(read_num)
+            except Exception:
+                process.kill()
+                process.wait()
+                raise
+            finally:
+                if hasattr(process.stdout, 'close'):
+                    process.stdout.close()
+            rc = process.wait()
+            if rc != 0:
+                stderr_file.seek(0)
+                raise subprocess.CalledProcessError(rc, cmd, stderr=stderr_file.read())
+
+        for nums in read_numbers.values():
+            nums.sort()
+        return read_numbers
+
+    @contextlib.contextmanager
+    def _assigned_reads(self, in_bam, bus_file, ecmap_file, txnames_file, read_order_file,
+                        h5ad_file, t2g_file, threshold):
+        """Yield (reads_fastq, targets, read_numbers_by_target). reads_fastq is None when no read is assigned."""
         if not os.path.exists(in_bam):
             raise FileNotFoundError(in_bam)
 
-        sample_name = sample_name or self._sample_name_from_input(in_bam)
-        if not target_ids:
-            self._write_empty_extract_outputs(out_dir)
+        with open(read_order_file, 'r') as inf:
+            read_order = json.load(inf)
+        targets = self.extract_hit_ids_from_h5ad(h5ad_file, threshold=threshold)
+        if not targets or read_order['empty']:
+            yield None, [], {}
+            return
+        if not read_order['read_numbers']:
+            raise ValueError(
+                "Kallisto read assignments need a kallisto count run with parity 'single' and technology 'bulk' "
+                "(read numbers were not recorded)"
+            )
+
+        ec_targets = self._single_target_ecs(ecmap_file, txnames_file, t2g_file, set(targets))
+        read_numbers = self._read_numbers_by_target(bus_file, ec_targets)
+        if not read_numbers:
+            yield None, targets, {}
             return
 
-        if self._is_fastq(in_bam):
-            self.execute('kb extract', out_dir, args=[in_bam], options=opts)
-        else:
-            if samtools.SamtoolsTool().isEmpty(in_bam):
-                self._write_empty_extract_outputs(out_dir)
+        with self._count_fastq(in_bam) as reads_fastq:
+            if (
+                os.path.getsize(reads_fastq) != read_order['reads_bytes']
+                or self._sha256_file(reads_fastq) != read_order['reads_sha256']
+            ):
+                raise ValueError(
+                    f"Reads from {in_bam} differ from the reads the count step aligned "
+                    "(FASTQ size or SHA-256 mismatch); pass the same reads to both steps"
+                )
+            yield reads_fastq, targets, read_numbers
+
+    def read_summary(self, in_bam, bus_file, ecmap_file, txnames_file, read_order_file, h5ad_file,
+                     t2g_file, out_dir, sample_name=None, threshold=1, id_to_tax_map=None,
+                     taxonomy_level='highest'):
+        """Write summary.tsv and read_hits.tsv for reads kb count assigned to targets with >= threshold counts."""
+        if taxonomy_level not in ('highest', 'deepest'):
+            raise ValueError("taxonomy_level must be one of: highest, deepest")
+        file.mkdir_p(out_dir)
+        sample_name = sample_name or self._sample_name_from_input(in_bam)
+        with self._assigned_reads(
+            in_bam, bus_file, ecmap_file, txnames_file, read_order_file, h5ad_file, t2g_file, threshold
+        ) as (reads_fastq, targets, read_numbers):
+            if not read_numbers:
+                self._write_empty_summary_outputs(out_dir)
+            else:
+                self._write_summary_tsvs(
+                    out_dir,
+                    reads_fastq,
+                    read_numbers,
+                    sample_name,
+                    id_to_tax_map=id_to_tax_map,
+                    taxonomy_level=taxonomy_level,
+                )
+
+    def extract(self, in_bam, bus_file, ecmap_file, txnames_file, read_order_file, h5ad_file,
+                t2g_file, out_dir, threshold=1):
+        """Write <out_dir>/<target>/1.fastq.gz with the reads kb count assigned to each target with >= threshold counts."""
+        file.mkdir_p(out_dir)
+        with self._assigned_reads(
+            in_bam, bus_file, ecmap_file, txnames_file, read_order_file, h5ad_file, t2g_file, threshold
+        ) as (reads_fastq, targets, read_numbers):
+            if not targets:
                 return
+            if not read_numbers:
+                for target in sorted(targets):
+                    target_dir = os.path.join(out_dir, target)
+                    file.mkdir_p(target_dir)
+                    with gzip.open(os.path.join(target_dir, '1.fastq.gz'), 'wb', compresslevel=1):
+                        pass
+                return
+            self._write_target_fastqs(out_dir, reads_fastq, targets, read_numbers)
 
-            tmp_fastq1 = file.mkstempfname('.1.fastq')
-            tmp_fastq2 = file.mkstempfname('.2.fastq')
-            tmp_fastq3 = file.mkstempfname('.s.fastq')
-            tmp_interleaved = None
-            try:
-                # Do not convert this to samtools bam2fq unless we can figure out how to replicate
-                # the clipping functionality of Picard SamToFastq
-                picard_tool = picard.SamToFastqTool()
-                picard_opts = {
-                    'CLIPPING_ATTRIBUTE': picard.SamToFastqTool.illumina_clipping_attribute,
-                    'CLIPPING_ACTION': 'X'
-                }
-                picard_tool.execute(in_bam, tmp_fastq1, tmp_fastq2, outFastq0=tmp_fastq3,
-                            picardOptions=picard.PicardTools.dict_to_picard_opts(picard_opts),
-                            JVMmemory=picard_tool.jvmMemDefault)
+    def _write_target_fastqs(self, out_dir, reads_fastq, targets, read_numbers_by_target):
+        read_to_target = {}
+        for target, read_nums in read_numbers_by_target.items():
+            for read_num in read_nums:
+                read_to_target[read_num] = target
+        selected = sorted(read_to_target)
 
-                # Detect if input bam was paired by checking fastq 2
-                if os.path.getsize(tmp_fastq2) < os.path.getsize(tmp_fastq3):
-                    self.execute('kb extract', out_dir, args=[tmp_fastq3], options=opts)
-                else:
-                    tmp_interleaved = file.mkstempfname('.interleaved.fastq')
-                    with open(tmp_fastq1, 'rb') as fastq1, open(tmp_fastq2, 'rb') as fastq2, open(tmp_interleaved, 'wb') as interleaved:
-                        while True:
-                            read1 = [fastq1.readline() for _ in range(4)]
-                            if not read1[0]:
+        tmp_path = file.mkstempfname('.kallisto_hits.fastq')
+        try:
+            offsets = {}
+            ptr = 0
+            n_selected = len(selected)
+            n_records = 0
+            with open(tmp_path, 'wb') as tmpf:
+                if n_selected:
+                    target_idx = selected[0]
+                    for idx, (name, comment, sequence, quality) in enumerate(self._iter_fastq_entries(reads_fastq)):
+                        n_records = idx + 1
+                        if idx == target_idx:
+                            header = f"@{name} {comment}" if comment else f"@{name}"
+                            record_bytes = f"{header}\n{sequence}\n+\n{quality}\n".encode('utf-8')
+                            offset = tmpf.tell()
+                            tmpf.write(record_bytes)
+                            offsets[idx] = (offset, len(record_bytes))
+                            ptr += 1
+                            if ptr == n_selected:
                                 break
-                            if any(line == b'' for line in read1[1:]):
-                                raise ValueError("Unexpected end of read 1 FASTQ while interleaving paired data")
-                            read2 = [fastq2.readline() for _ in range(4)]
-                            if any(line == b'' for line in read2):
-                                raise ValueError("Unexpected end of read 2 FASTQ while interleaving paired data")
-                            interleaved.writelines(read1)
-                            interleaved.writelines(read2)
-                        if fastq2.readline():
-                            raise ValueError("Read 2 FASTQ contains extra data after interleaving paired data")
+                            target_idx = selected[ptr]
+                    if ptr < n_selected:
+                        raise ValueError(
+                            f"{reads_fastq} has {n_records} records but the BUS file references read number {selected[ptr]}"
+                        )
 
-                    self.execute('kb extract', out_dir, args=[tmp_interleaved], options=opts)
-            finally:
-                for path in (tmp_fastq1, tmp_fastq2, tmp_fastq3, tmp_interleaved):
-                    if path and os.path.exists(path):
-                        try:
-                            os.unlink(path)
-                        except OSError as e:
-                            log.warning("Failed to delete temporary file %s: %s", path, e)
-
-        self._write_extract_tsvs(out_dir, target_ids, sample_name, id_to_tax_map=id_to_tax_map, taxonomy_level=taxonomy_level)
+            with open(tmp_path, 'rb') as tmpf:
+                for target in sorted(targets):
+                    target_dir = os.path.join(out_dir, target)
+                    file.mkdir_p(target_dir)
+                    out_fastq = os.path.join(target_dir, '1.fastq.gz')
+                    with gzip.open(out_fastq, 'wb', compresslevel=1) as outf:
+                        for read_num in sorted(read_numbers_by_target.get(target, ())):
+                            offset, length = offsets[read_num]
+                            tmpf.seek(offset)
+                            outf.write(tmpf.read(length))
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError as e:
+                    log.warning("Failed to delete temporary file %s: %s", tmp_path, e)
 
     @staticmethod
     def _is_fastq(input_path):
@@ -374,7 +578,7 @@ class Kallisto(core.Tool):
         adata.write_h5ad(exposed_h5ad)
         self.write_counts_tsv_from_h5ad(exposed_h5ad, os.path.join(out_dir, self.COUNTS_TSV))
 
-    def _write_empty_extract_outputs(self, out_dir):
+    def _write_empty_summary_outputs(self, out_dir):
         file.mkdir_p(out_dir)
         with file.open_or_gzopen(os.path.join(out_dir, self.READ_HITS_TSV), 'wt') as read_hits_outf:
             csv.writer(read_hits_outf, delimiter='\t', lineterminator='\n').writerow(self.READ_HITS_HEADER)
@@ -512,11 +716,30 @@ class Kallisto(core.Tool):
         target = target_taxon.strip().lower()
         return any(value.strip().lower() == target for value in taxonomy_lineage.split(';'))
 
-    def _write_extract_tsvs(self, out_dir, target_ids, sample_name, id_to_tax_map=None, taxonomy_level='highest'):
-        if not target_ids:
-            raise ValueError("target_ids must be provided when writing read hit TSV")
+    def _write_summary_tsvs(self, out_dir, reads_fastq, read_numbers_by_target, sample_name,
+                            id_to_tax_map=None, taxonomy_level='highest'):
         taxonomy_map = self._load_id_to_tax_map(id_to_tax_map, taxonomy_level)
-        target_id_set = set(target_ids)
+        selected = sorted(set().union(*read_numbers_by_target.values())) if read_numbers_by_target else []
+        read_info = {}
+        ptr = 0
+        n_selected = len(selected)
+        n_records = 0
+        if n_selected:
+            target_idx = selected[0]
+            for idx, record in enumerate(self._iter_fastq_records(reads_fastq)):
+                n_records = idx + 1
+                if idx == target_idx:
+                    read_info[idx] = record
+                    ptr += 1
+                    if ptr == n_selected:
+                        break
+                    target_idx = selected[ptr]
+            if ptr < n_selected:
+                raise ValueError(
+                    f"{reads_fastq} has {n_records} records but the BUS file references read number {selected[ptr]}"
+                )
+
+        file.mkdir_p(out_dir)
         out_tsv = os.path.join(out_dir, self.READ_HITS_TSV)
         summary_tsv = os.path.join(out_dir, self.SUMMARY_TSV)
         with file.open_or_gzopen(out_tsv, 'wt') as read_hits_outf, file.open_or_gzopen(summary_tsv, 'wt') as summary_outf:
@@ -524,11 +747,12 @@ class Kallisto(core.Tool):
             summary_writer = csv.writer(summary_outf, delimiter='\t', lineterminator='\n')
             read_hits_writer.writerow(self.READ_HITS_HEADER)
             summary_writer.writerow(self.SUMMARY_HEADER)
-            for fastq_path, db_hit_id in self._iter_extracted_fastqs(out_dir, target_id_set):
-                taxonomy_lineage, taxonomy_name = self._taxonomy_for_hit(db_hit_id, taxonomy_map, id_to_tax_map is not None)
-                for read_id, sequence_length in self._iter_fastq_records(fastq_path):
-                    read_hits_writer.writerow((read_id, db_hit_id))
-                    summary_writer.writerow((sample_name, read_id, db_hit_id, taxonomy_lineage, taxonomy_name, sequence_length))
+            for target in sorted(read_numbers_by_target):
+                taxonomy_lineage, taxonomy_name = self._taxonomy_for_hit(target, taxonomy_map, id_to_tax_map is not None)
+                for read_num in sorted(read_numbers_by_target[target]):
+                    read_id, sequence_length = read_info[read_num]
+                    read_hits_writer.writerow((read_id, target))
+                    summary_writer.writerow((sample_name, read_id, target, taxonomy_lineage, taxonomy_name, sequence_length))
 
     @classmethod
     def _load_id_to_tax_map(cls, id_to_tax_map, taxonomy_level='highest'):
@@ -646,16 +870,27 @@ class Kallisto(core.Tool):
         return ('', '')
 
     @staticmethod
-    def _iter_extracted_fastqs(out_dir, target_ids):
-        for db_hit_id in sorted(target_ids):
-            target_dir = os.path.join(out_dir, db_hit_id)
-            if not os.path.isdir(target_dir):
-                continue
-            for root, dirs, filenames in os.walk(target_dir):
-                dirs[:] = sorted(dirs)
-                for filename in sorted(filenames):
-                    if filename.lower().endswith(_FASTQ_SUFFIXES):
-                        yield os.path.join(root, filename), db_hit_id
+    def _iter_fastq_entries(fastq_path):
+        open_fn = gzip.open if fastq_path.lower().endswith('.gz') else open
+        with open_fn(fastq_path, 'rt') as inf:
+            while True:
+                header = inf.readline()
+                if not header:
+                    break
+                sequence = inf.readline()
+                plus = inf.readline()
+                quality = inf.readline()
+                if not sequence or not plus or not quality:
+                    raise ValueError(f"Unexpected end of FASTQ record in {fastq_path}")
+                if not header.startswith('@'):
+                    raise ValueError(f"Expected FASTQ header line starting with @ in {fastq_path}: {header.rstrip()}")
+                if not plus.startswith('+'):
+                    raise ValueError(f"Expected FASTQ separator line starting with + in {fastq_path}: {plus.rstrip()}")
+                h = header[1:].rstrip('\r\n')
+                parts = _FASTQ_WS_RE.split(h, maxsplit=1)
+                name = parts[0]
+                comment = parts[1] if len(parts) > 1 else ''
+                yield name, comment, sequence.rstrip('\r\n'), quality.rstrip('\r\n')
 
     @staticmethod
     def _iter_fastq_records(fastq_path):

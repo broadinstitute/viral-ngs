@@ -1,10 +1,12 @@
 # Unit tests for kallisto
 import csv
 import gzip
+import hashlib
+import io
+import json
 import os
 import subprocess
-from unittest.mock import patch
-
+from unittest.mock import MagicMock, patch
 import anndata
 import numpy as np
 import pytest
@@ -119,7 +121,9 @@ def test_classify_runs_count_single_end_from_bam(kallisto_tool, kallisto_inputs)
          patch('viral_ngs.classify.kallisto.samtools.SamtoolsTool', autospec=True) as samtools_cls, \
          patch('viral_ngs.classify.kallisto.subprocess.Popen', autospec=True) as mock_popen, \
          patch('viral_ngs.classify.kallisto.os.path.getsize', side_effect=lambda path: size_map.get(path, 1000)), \
-         patch.object(kallisto_tool, '_finalize_count_outputs') as finalize_outputs:
+         patch.object(kallisto_tool, '_finalize_count_outputs') as finalize_outputs, \
+         patch.object(kallisto_tool, '_write_read_order') as write_order, \
+         patch.object(kallisto_tool, '_sha256_file', return_value='digest'):
 
         picard_cls.illumina_clipping_attribute = 'XT'
         picard = picard_cls.return_value
@@ -141,9 +145,18 @@ def test_classify_runs_count_single_end_from_bam(kallisto_tool, kallisto_inputs)
         assert util_misc.list_contains(['--parity', 'single'], args)
         assert '--loom' in args
         assert '--h5ad' in args
+        assert '--num' in args
         expected_threads = str(util_misc.sanitize_thread_count(3))
         assert util_misc.list_contains(['-t', expected_threads], args)
         finalize_outputs.assert_called_once_with('out_dir', 'G5012.3.testreads')
+        write_order.assert_called_once_with(
+            'out_dir',
+            read_numbers=True,
+            parity='single',
+            technology='bulk',
+            reads_bytes=10,
+            reads_sha256='digest',
+        )
         picard.execute.assert_called_once_with(
             kallisto_inputs['bam'],
             'single.1.fastq',
@@ -159,7 +172,9 @@ def test_classify_runs_count_with_fastq_input(kallisto_tool, kallisto_inputs):
     with patch('viral_ngs.classify.kallisto.os.path.exists', return_value=True), \
          patch('viral_ngs.classify.kallisto.subprocess.Popen', autospec=True) as mock_popen, \
          patch('viral_ngs.classify.kallisto.samtools.SamtoolsTool', autospec=True) as samtools_cls, \
-         patch.object(kallisto_tool, '_finalize_count_outputs') as finalize_outputs:
+         patch.object(kallisto_tool, '_finalize_count_outputs') as finalize_outputs, \
+         patch.object(kallisto_tool, '_write_read_order') as write_order, \
+         patch.object(kallisto_tool, '_sha256_file', return_value='digest'):
 
         samtools = samtools_cls.return_value
         samtools.isEmpty.return_value = False
@@ -175,10 +190,56 @@ def test_classify_runs_count_with_fastq_input(kallisto_tool, kallisto_inputs):
         assert args[-1] == kallisto_inputs['fastq']
         assert util_misc.list_contains(['--parity', 'single'], args)
         assert '--h5ad' in args
+        assert '--num' in args
         expected_threads = str(util_misc.sanitize_thread_count(3))
         assert util_misc.list_contains(['-t', expected_threads], args)
         finalize_outputs.assert_called_once_with('out_dir', 'SRR12340077.2.sample')
+        write_order.assert_called_once_with(
+            'out_dir',
+            read_numbers=True,
+            parity='single',
+            technology='bulk',
+            reads_bytes=os.path.getsize(kallisto_inputs['fastq']),
+            reads_sha256='digest',
+        )
 
+
+def test_classify_omits_read_numbers_for_paired_parity(kallisto_tool, kallisto_inputs):
+    with patch('viral_ngs.classify.kallisto.os.path.exists', return_value=True), \
+         patch('viral_ngs.classify.kallisto.subprocess.Popen', autospec=True) as mock_popen, \
+         patch('viral_ngs.classify.kallisto.samtools.SamtoolsTool', autospec=True) as samtools_cls, \
+         patch.object(kallisto_tool, '_finalize_count_outputs') as finalize_outputs, \
+         patch.object(kallisto_tool, '_write_read_order') as write_order, \
+         patch.object(kallisto_tool, '_sha256_file', return_value='digest'):
+
+        samtools = samtools_cls.return_value
+        samtools.isEmpty.return_value = False
+
+        mock_process = mock_popen.return_value
+        mock_process.communicate.return_value = ('', '')
+        mock_process.returncode = 0
+
+        kallisto_tool.classify(
+            kallisto_inputs['fastq'],
+            kallisto_inputs['index'],
+            'out_dir',
+            kallisto_inputs['t2g'],
+            parity='paired',
+            num_threads=3,
+        )
+
+        args = mock_popen.call_args[0][0]
+        assert ['kb', 'count'] == args[:2]
+        assert '--num' not in args
+        finalize_outputs.assert_called_once_with('out_dir', 'SRR12340077.2.sample')
+        write_order.assert_called_once_with(
+            'out_dir',
+            read_numbers=False,
+            parity='paired',
+            technology='bulk',
+            reads_bytes=os.path.getsize(kallisto_inputs['fastq']),
+            reads_sha256='digest',
+        )
 
 @pytest.mark.parametrize('missing_name', ['missing.bam', 'missing.fastq'])
 def test_classify_raises_when_input_is_missing(kallisto_tool, kallisto_inputs, tmp_path, missing_name):
@@ -215,35 +276,19 @@ def test_classify_returns_early_when_bam_is_empty(kallisto_tool, kallisto_inputs
     with open(counts_tsv) as inf:
         assert inf.read() == 'sample_id\tdb_hit_id\tcount\n'
 
-
-@pytest.mark.parametrize('missing_name', ['missing.bam', 'missing.fastq'])
-def test_extract_raises_when_input_is_missing(kallisto_tool, kallisto_inputs, tmp_path, missing_name):
-    missing_input = tmp_path / missing_name
-
-    with pytest.raises(FileNotFoundError, match=missing_name):
-        kallisto_tool.extract(
-            str(missing_input),
-            kallisto_inputs['index'],
-            ['hit1'],
-            str(tmp_path / 'out'),
-            kallisto_inputs['t2g'],
-        )
-
-
-def test_extract_writes_empty_tsvs_when_bam_is_empty(kallisto_tool, kallisto_inputs, tmp_path):
-    out_dir = str(tmp_path / 'empty-extract-out')
-
-    with patch('viral_ngs.classify.kallisto.samtools.SamtoolsTool', autospec=True) as samtools_cls:
-        samtools = samtools_cls.return_value
-        samtools.isEmpty.return_value = True
-
-        kallisto_tool.extract(kallisto_inputs['bam'], kallisto_inputs['index'], ['hit1'], out_dir, kallisto_inputs['t2g'])
-
-    with open(os.path.join(out_dir, 'read_hits.tsv')) as inf:
-        assert inf.read() == 'read_id\tdb_hit_id\n'
-    with open(os.path.join(out_dir, 'summary.tsv')) as inf:
-        assert inf.read() == 'SAMPLE_ID\tREAD_ID\tDB_ID\tTAXONOMY_LINEAGE\tTAXONOMY_NAME\tSEQUENCE_LENGTH\n'
-
+    for name in ('output.bus', 'matrix.ec', 'transcripts.txt'):
+        path = os.path.join(out_dir, name)
+        assert os.path.exists(path)
+        assert os.path.getsize(path) == 0
+    with open(os.path.join(out_dir, 'read_order.json')) as inf:
+        assert json.load(inf) == {
+            'empty': True,
+            'parity': 'single',
+            'read_numbers': False,
+            'reads_bytes': 0,
+            'reads_sha256': '',
+            'technology': 'bulk',
+        }
 
 def test_write_empty_count_outputs_creates_h5ad_and_header_only_counts(kallisto_tool, tmp_path):
     kallisto_tool._write_empty_count_outputs(str(tmp_path), 'empty-sample')
@@ -262,16 +307,6 @@ def test_write_empty_count_outputs_creates_h5ad_and_header_only_counts(kallisto_
 
     with open(counts_tsv) as inf:
         assert inf.read() == 'sample_id\tdb_hit_id\tcount\n'
-
-
-def test_extract_with_no_targets_writes_empty_tsvs(kallisto_tool, kallisto_inputs, tmp_path):
-    kallisto_tool.extract(kallisto_inputs['bam'], kallisto_inputs['index'], [], str(tmp_path), kallisto_inputs['t2g'])
-
-    with open(tmp_path / 'read_hits.tsv') as inf:
-        assert inf.read() == 'read_id\tdb_hit_id\n'
-    with open(tmp_path / 'summary.tsv') as inf:
-        assert inf.read() == 'SAMPLE_ID\tREAD_ID\tDB_ID\tTAXONOMY_LINEAGE\tTAXONOMY_NAME\tSEQUENCE_LENGTH\n'
-
 
 def read_tsv(path):
     with open(path) as inf:
@@ -517,66 +552,306 @@ def test_write_top_taxa_report_from_counts_tsv_rejects_invalid_count(kallisto_to
         kallisto_tool.write_top_taxa_report_from_counts_tsv(str(counts_tsv), str(tmp_path / 'top_taxa.tsv'))
 
 
-def test_write_extract_tsvs_writes_targeted_gz_fastq_hits(kallisto_tool, tmp_path):
-    target_dir = tmp_path / 'hit1'
-    target_dir.mkdir()
-    with gzip.open(target_dir / '1.fastq.gz', 'wt') as outf:
-        outf.write('@read one\nACGT\n+\n!!!!\n@read2\nTGCA\n+\n!!!!\n')
-    unrelated_dir = tmp_path / 'metadata'
-    unrelated_dir.mkdir()
-    with open(unrelated_dir / 'ignored.fastq', 'wt') as outf:
-        outf.write('@ignored\nACGT\n+\n!!!!\n')
+def test_write_read_order_writes_json(tmp_path, kallisto_tool):
+    kallisto_tool._write_read_order(
+        str(tmp_path),
+        read_numbers=True,
+        parity='single',
+        technology='bulk',
+        reads_bytes=42,
+        reads_sha256='ab',
+    )
+    with open(tmp_path / 'read_order.json') as inf:
+        assert json.load(inf) == {
+            'empty': False,
+            'parity': 'single',
+            'read_numbers': True,
+            'reads_bytes': 42,
+            'reads_sha256': 'ab',
+            'technology': 'bulk',
+        }
 
-    kallisto_tool._write_extract_tsvs(str(tmp_path), ['hit1'], sample_name='')
 
-    assert read_tsv(tmp_path / 'read_hits.tsv') == [
-        {'read_id': 'read', 'db_hit_id': 'hit1'},
-        {'read_id': 'read2', 'db_hit_id': 'hit1'},
-    ]
+def test_sha256_file_matches_hashlib(tmp_path):
+    data = b'ACGT0123456789\n' * 100000
+    sample = tmp_path / 'sample.fastq'
+    sample.write_bytes(data)
+    assert kallisto.Kallisto._sha256_file(str(sample)) == hashlib.sha256(data).hexdigest()
 
 
-def test_write_extract_tsvs_writes_summary_with_taxonomy(kallisto_tool, tmp_path):
-    target_dir = tmp_path / 'hit1'
-    target_dir.mkdir()
-    with gzip.open(target_dir / '1.fastq.gz', 'wt') as outf:
-        outf.write('@read1/1\nACGT\n+\n!!!!\n@read2/2\nTGCAT\n+\n!!!!!\n')
+def test_single_target_ecs_keeps_only_single_targeted_ecs(tmp_path):
+    txnames = tmp_path / 'transcripts.txt'
+    txnames.write_text('tA1\ntA2\ntB1\ntX\n')
+    t2g = tmp_path / 't2g.txt'
+    t2g.write_text('tA1\tgA\ntA2\tgA\ntB1\tgB\n')
+    ecmap = tmp_path / 'matrix.ec'
+    ecmap.write_text('0\t0\n1\t0,1\n2\t0,2\n3\t2\n4\t3\n5\t1,3\n')
+
+    assert kallisto.Kallisto._single_target_ecs(
+        str(ecmap), str(txnames), str(t2g), {'gA'}
+    ) == {0: 'gA', 1: 'gA', 5: 'gA'}
+
+
+def test_read_numbers_by_target_parses_bustools_text():
+    def make_proc(lines, returncode=0):
+        proc = MagicMock()
+        proc.stdout = io.StringIO(''.join(lines))
+        proc.wait.return_value = returncode
+        proc.returncode = returncode
+        return proc
+
+    with patch.object(kallisto.Kallisto, '_bustools_path', return_value='/usr/bin/bustools'):
+        with patch(
+            'viral_ngs.classify.kallisto.subprocess.Popen',
+            return_value=make_proc([
+                'AAAA\tTTTT\t1\t1\t7\n',
+                'AAAA\tTTTT\t5\t1\t2\n',
+                'AAAA\tTTTT\t9\t1\t4\n',
+            ]),
+        ) as mock_popen:
+            result = kallisto.Kallisto._read_numbers_by_target('output.bus', {1: 'gA', 5: 'gA'})
+        assert result == {'gA': [2, 7]}
+        assert mock_popen.call_args[0][0] == ['/usr/bin/bustools', 'text', '-f', '-p', 'output.bus']
+
+        with patch(
+            'viral_ngs.classify.kallisto.subprocess.Popen',
+            return_value=make_proc([
+                'AAAA\tTTTT\t1\t1\t7\n',
+                'AAAA\tTTTT\t5\t1\t7\n',
+            ]),
+        ):
+            with pytest.raises(ValueError, match='Read number 7 appears in more than one record'):
+                kallisto.Kallisto._read_numbers_by_target('output.bus', {1: 'gA', 5: 'gA'})
+
+        with patch(
+            'viral_ngs.classify.kallisto.subprocess.Popen',
+            return_value=make_proc([], returncode=1),
+        ):
+            with pytest.raises(subprocess.CalledProcessError):
+                kallisto.Kallisto._read_numbers_by_target('output.bus', {1: 'gA'})
+
+
+def test_write_summary_tsvs_orders_by_target_then_read_number(tmp_path, kallisto_tool):
+    fastq = tmp_path / 'reads.fastq'
+    fastq.write_text(
+        '@r0 comment\nACGT\n+\n!!!!\n'
+        '@r1/1\nACGTA\n+\n!!!!!\n'
+        '@r2\tc2\nACGTAC\n+\n!!!!!!\n'
+        '@r3\nACG\n+\n!!!\n'
+        '@r4 extra info\nACGTACG\n+\n!!!!!!!\n'
+        '@r5\nAC\n+\n!!\n'
+    )
     taxonomy_map = tmp_path / 'taxonomy.csv'
     taxonomy_map.write_text(
         'palmDB_ID,palmDB_ID,tax_level_1,tax_level_2,strand\n'
-        'hit1,hit1,Viruses,Coronaviridae,+\n'
+        'u1,u1,Viruses,Coronaviridae,+\n'
     )
+    out_dir = tmp_path / 'out'
 
-    kallisto_tool._write_extract_tsvs(
-        str(tmp_path),
-        ['hit1'],
+    kallisto_tool._write_summary_tsvs(
+        str(out_dir),
+        str(fastq),
+        {'u2': [1, 4], 'u1': [3]},
         sample_name='sampleA',
         id_to_tax_map=str(taxonomy_map),
         taxonomy_level='deepest',
     )
 
-    assert read_tsv(tmp_path / 'summary.tsv') == [
-        {
-            'SAMPLE_ID': 'sampleA',
-            'READ_ID': 'read1/1',
-            'DB_ID': 'hit1',
-            'TAXONOMY_LINEAGE': 'Viruses;Coronaviridae',
-            'TAXONOMY_NAME': 'Coronaviridae',
-            'SEQUENCE_LENGTH': '4',
-        },
-        {
-            'SAMPLE_ID': 'sampleA',
-            'READ_ID': 'read2/2',
-            'DB_ID': 'hit1',
-            'TAXONOMY_LINEAGE': 'Viruses;Coronaviridae',
-            'TAXONOMY_NAME': 'Coronaviridae',
-            'SEQUENCE_LENGTH': '5',
-        },
-    ]
+    assert (out_dir / 'read_hits.tsv').read_text() == (
+        'read_id\tdb_hit_id\n'
+        'r3\tu1\n'
+        'r1/1\tu2\n'
+        'r4\tu2\n'
+    )
+    assert (out_dir / 'summary.tsv').read_text() == (
+        'SAMPLE_ID\tREAD_ID\tDB_ID\tTAXONOMY_LINEAGE\tTAXONOMY_NAME\tSEQUENCE_LENGTH\n'
+        'sampleA\tr3\tu1\tViruses;Coronaviridae\tCoronaviridae\t3\n'
+        'sampleA\tr1/1\tu2\tUnclassified RdRP\tUnclassified RdRP\t5\n'
+        'sampleA\tr4\tu2\tUnclassified RdRP\tUnclassified RdRP\t7\n'
+    )
 
 
-def test_write_extract_tsvs_requires_targets(kallisto_tool, tmp_path):
-    with pytest.raises(ValueError, match='target_ids must be provided'):
-        kallisto_tool._write_extract_tsvs(str(tmp_path), [], sample_name='')
+def test_write_summary_tsvs_raises_when_fastq_is_short(tmp_path, kallisto_tool):
+    fastq = tmp_path / 'short.fastq'
+    fastq.write_text(
+        '@r0\nACGT\n+\n!!!!\n'
+        '@r1\nACGT\n+\n!!!!\n'
+        '@r2\nACGT\n+\n!!!!\n'
+    )
+    with pytest.raises(ValueError, match='references read number 10'):
+        kallisto_tool._write_summary_tsvs(str(tmp_path / 'out'), str(fastq), {'u1': [10]}, sample_name='s')
+
+
+def test_write_target_fastqs_writes_kseq_formatted_records(tmp_path, kallisto_tool):
+    fastq = tmp_path / 'reads.fastq'
+    fastq.write_text(
+        '@r0 comment\nACGT\n+\n!!!!\n'
+        '@r1/1\nACGTA\n+\n!!!!!\n'
+        '@r2\tc2\nACGTAC\n+\n######\n'
+        '@r3\nACG\n+\n$$$\n'
+        '@r4 extra info\nACGTACG\n+\n%%%%%%%\n'
+        '@r5\nAC\n+\n&&\n'
+    )
+    out_dir = tmp_path / 'extract'
+
+    kallisto_tool._write_target_fastqs(
+        str(out_dir),
+        str(fastq),
+        targets=['u1', 'u2', 'u3'],
+        read_numbers_by_target={'u2': [2, 0], 'u1': [3]},
+    )
+
+    with gzip.open(out_dir / 'u1' / '1.fastq.gz', 'rb') as inf:
+        assert inf.read().decode() == '@r3\nACG\n+\n$$$\n'
+    with gzip.open(out_dir / 'u2' / '1.fastq.gz', 'rb') as inf:
+        assert inf.read().decode() == '@r0 comment\nACGT\n+\n!!!!\n@r2 c2\nACGTAC\n+\n######\n'
+    assert (out_dir / 'u3' / '1.fastq.gz').exists()
+    with gzip.open(out_dir / 'u3' / '1.fastq.gz', 'rb') as inf:
+        assert inf.read().decode() == ''
+
+
+def test_read_summary_without_targets_writes_headers_only(tmp_path, kallisto_tool):
+    reads = tmp_path / 'reads.bam'
+    reads.write_bytes(b'placeholder')
+    h5ad = tmp_path / 'adata.h5ad'
+    adata = anndata.AnnData(np.zeros((1, 2), dtype=np.int64))
+    adata.obs_names = ['s']
+    adata.var_names = ['u1', 'u2']
+    adata.write_h5ad(h5ad)
+    read_order = tmp_path / 'read_order.json'
+    read_order.write_text(json.dumps({
+        'empty': False,
+        'parity': 'single',
+        'read_numbers': True,
+        'reads_bytes': 11,
+        'reads_sha256': 'abc',
+        'technology': 'bulk',
+    }))
+    out_dir = tmp_path / 'summary'
+
+    with patch.object(kallisto_tool, '_count_fastq', side_effect=AssertionError('should not convert')):
+        kallisto_tool.read_summary(
+            str(reads),
+            str(tmp_path / 'output.bus'),
+            str(tmp_path / 'matrix.ec'),
+            str(tmp_path / 'transcripts.txt'),
+            str(read_order),
+            str(h5ad),
+            str(tmp_path / 't2g.txt'),
+            str(out_dir),
+        )
+
+    assert (out_dir / 'read_hits.tsv').read_text() == 'read_id\tdb_hit_id\n'
+    assert (out_dir / 'summary.tsv').read_text() == (
+        'SAMPLE_ID\tREAD_ID\tDB_ID\tTAXONOMY_LINEAGE\tTAXONOMY_NAME\tSEQUENCE_LENGTH\n'
+    )
+
+
+def test_extract_with_targets_but_no_assigned_reads_writes_empty_files(tmp_path, kallisto_tool):
+    reads = tmp_path / 'reads.bam'
+    reads.write_bytes(b'placeholder')
+    h5ad = tmp_path / 'adata.h5ad'
+    adata = anndata.AnnData(np.array([[2]], dtype=np.int64))
+    adata.obs_names = ['s']
+    adata.var_names = ['u1']
+    adata.write_h5ad(h5ad)
+    read_order = tmp_path / 'read_order.json'
+    read_order.write_text(json.dumps({
+        'empty': False,
+        'parity': 'single',
+        'read_numbers': True,
+        'reads_bytes': 11,
+        'reads_sha256': 'abc',
+        'technology': 'bulk',
+    }))
+    out_dir = tmp_path / 'extract'
+
+    with patch.object(kallisto_tool, '_single_target_ecs', return_value={0: 'u1'}), \
+         patch.object(kallisto_tool, '_read_numbers_by_target', return_value={}), \
+         patch.object(kallisto_tool, '_count_fastq', side_effect=AssertionError('should not convert')):
+        kallisto_tool.extract(
+            str(reads),
+            str(tmp_path / 'output.bus'),
+            str(tmp_path / 'matrix.ec'),
+            str(tmp_path / 'transcripts.txt'),
+            str(read_order),
+            str(h5ad),
+            str(tmp_path / 't2g.txt'),
+            str(out_dir),
+        )
+
+    extracted = out_dir / 'u1' / '1.fastq.gz'
+    assert extracted.exists()
+    with gzip.open(extracted, 'rb') as inf:
+        assert inf.read().decode() == ''
+
+
+def test_assigned_reads_rejects_count_run_without_read_numbers(tmp_path, kallisto_tool):
+    reads = tmp_path / 'reads.fastq'
+    reads.write_text('@r0\nACGT\n+\n!!!!\n')
+    h5ad = tmp_path / 'adata.h5ad'
+    adata = anndata.AnnData(np.array([[1]], dtype=np.int64))
+    adata.obs_names = ['s']
+    adata.var_names = ['u1']
+    adata.write_h5ad(h5ad)
+    read_order = tmp_path / 'read_order.json'
+    read_order.write_text(json.dumps({
+        'empty': False,
+        'parity': 'paired',
+        'read_numbers': False,
+        'reads_bytes': reads.stat().st_size,
+        'reads_sha256': hashlib.sha256(reads.read_bytes()).hexdigest(),
+        'technology': 'bulk',
+    }))
+
+    with pytest.raises(ValueError, match='read numbers were not recorded'):
+        with kallisto_tool._assigned_reads(
+            str(reads),
+            str(tmp_path / 'output.bus'),
+            str(tmp_path / 'matrix.ec'),
+            str(tmp_path / 'transcripts.txt'),
+            str(read_order),
+            str(h5ad),
+            str(tmp_path / 't2g.txt'),
+            threshold=1,
+        ):
+            pass
+
+
+def test_assigned_reads_rejects_same_size_different_reads(tmp_path, kallisto_tool):
+    reads = tmp_path / 'reads.fastq'
+    reads.write_text('@r0\nACGT\n+\n!!!!\n')
+    other = b'@r0\nTGCA\n+\n!!!!\n'
+    assert len(other) == reads.stat().st_size
+    h5ad = tmp_path / 'adata.h5ad'
+    adata = anndata.AnnData(np.array([[1]], dtype=np.int64))
+    adata.obs_names = ['s']
+    adata.var_names = ['u1']
+    adata.write_h5ad(h5ad)
+    read_order = tmp_path / 'read_order.json'
+    read_order.write_text(json.dumps({
+        'empty': False,
+        'parity': 'single',
+        'read_numbers': True,
+        'reads_bytes': reads.stat().st_size,
+        'reads_sha256': hashlib.sha256(other).hexdigest(),
+        'technology': 'bulk',
+    }))
+
+    with patch.object(kallisto_tool, '_single_target_ecs', return_value={0: 'u1'}), \
+         patch.object(kallisto_tool, '_read_numbers_by_target', return_value={'u1': [0]}):
+        with pytest.raises(ValueError, match='differ from the reads the count step aligned'):
+            with kallisto_tool._assigned_reads(
+                str(reads),
+                str(tmp_path / 'output.bus'),
+                str(tmp_path / 'matrix.ec'),
+                str(tmp_path / 'transcripts.txt'),
+                str(read_order),
+                str(h5ad),
+                str(tmp_path / 't2g.txt'),
+                threshold=1,
+            ):
+                pass
 
 
 def test_iter_fastq_records_rejects_malformed_fastq(tmp_path):

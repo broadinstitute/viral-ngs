@@ -1,17 +1,21 @@
 # Integration tests for kallisto
 import argparse
 import csv
+import gzip
+import io
 import os
 import platform
+import subprocess
 from pathlib import Path
 
 import anndata
+import numpy as np
 import pytest
 
 from viral_ngs import metagenomics
+from viral_ngs.classify import kallisto
 from viral_ngs.core import file as util_file
 from viral_ngs.core import picard
-
 # Skip all tests on ARM platforms - kallisto is x86-only in this build configuration
 IS_ARM = platform.machine() in ('arm64', 'aarch64')
 pytestmark = pytest.mark.skipif(IS_ARM, reason="kallisto requires x86-only bioconda packages (not available on ARM)")
@@ -68,39 +72,6 @@ def kallisto_count_result(tmp_path_factory, kallisto_inputs, kallisto_bam):
         'h5ad': h5ad_file,
         'counts_tsv': counts_tsv,
     }
-
-
-@pytest.fixture(scope='module')
-def kallisto_extract_result(tmp_path_factory, kallisto_inputs, kallisto_bam):
-    workdir = tmp_path_factory.mktemp('kallisto_extract')
-    out_dir = Path(workdir) / 'extract'
-    out_dir.mkdir()
-    taxonomy_map = Path(workdir) / 'taxonomy.csv'
-    taxonomy_map.write_text(
-        'palmDB_ID,palmDB_ID,tax_level_1,tax_level_2,strand\n'
-        'u100031,u100031,Viruses,Coronaviridae,+\n'
-    )
-    argv = [
-        '--index', kallisto_inputs['index'],
-        '--t2g', kallisto_inputs['t2g'],
-        '--out_dir', str(out_dir),
-        '--targets', 'u100031',
-        '--sample-id', 'extract-sample',
-        '--id-to-tax-map', str(taxonomy_map),
-        '--taxonomy-level', 'deepest',
-        '--protein',
-        '--threads', '4',
-        kallisto_bam
-    ]
-    _run_metagenomics(metagenomics.parser_kallisto_extract, argv, cwd=str(workdir))
-    extracted = out_dir / 'u100031' / '1.fastq.gz'
-    read_hits = out_dir / 'read_hits.tsv'
-    summary = out_dir / 'summary.tsv'
-    assert extracted.exists(), f"Expected extracted reads at {extracted}"
-    assert read_hits.exists(), f"Expected read hit manifest at {read_hits}"
-    assert summary.exists(), f"Expected summary TSV at {summary}"
-    count = util_file.count_fastq_reads(str(extracted))
-    return {'workdir': Path(workdir), 'reads': extracted, 'read_hits': read_hits, 'summary': summary, 'count': count}
 
 
 @pytest.fixture(scope='module')
@@ -191,21 +162,235 @@ def test_kallisto_count_output_feeds_top_taxa_report(kallisto_count_result):
     assert all(float(row['pct_of_focal']) >= 0.0 for row in report_rows)
 
 
-def test_kallisto_extract_yields_expected_reads(kallisto_extract_result):
-    assert kallisto_extract_result['count'] == 3
-    with open(kallisto_extract_result['read_hits']) as inf:
-        rows = list(csv.DictReader(inf, delimiter='\t'))
-    assert len(rows) == 3
-    assert {row['db_hit_id'] for row in rows} == {'u100031'}
-    assert all(row['read_id'] for row in rows)
-    with open(kallisto_extract_result['summary']) as inf:
-        summary_rows = list(csv.DictReader(inf, delimiter='\t'))
-    assert len(summary_rows) == 3
-    assert set(summary_rows[0]) == {'SAMPLE_ID', 'READ_ID', 'DB_ID', 'TAXONOMY_LINEAGE', 'TAXONOMY_NAME', 'SEQUENCE_LENGTH'}
-    assert {row['SAMPLE_ID'] for row in summary_rows} == {'extract-sample'}
-    assert {row['DB_ID'] for row in summary_rows} == {'u100031'}
-    assert {row['TAXONOMY_NAME'] for row in summary_rows} == {'Coronaviridae'}
-    assert all(int(row['SEQUENCE_LENGTH']) > 0 for row in summary_rows)
+def _kb_extract_reference(fastq, index, t2g, targets, work_dir, protein, sample_id, taxonomy_map, taxonomy_level):
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    cmd = ['kb', 'extract', '-i', index, '-g', t2g, '-ts', *targets, '-t', '2', '-o', str(work_dir)]
+    if protein:
+        cmd.append('--aa')
+    cmd.append(fastq)
+    subprocess.run(
+        cmd,
+        check=True,
+        capture_output=True,
+        text=True,
+        env=dict(os.environ, PANDAS_FUTURE_INFER_STRING='0'),
+    )
+
+    tax_map = kallisto.Kallisto._load_id_to_tax_map(taxonomy_map, taxonomy_level)
+    read_hits_buf = io.StringIO()
+    summary_buf = io.StringIO()
+    read_hits_writer = csv.writer(read_hits_buf, delimiter='\t', lineterminator='\n')
+    summary_writer = csv.writer(summary_buf, delimiter='\t', lineterminator='\n')
+    read_hits_writer.writerow(kallisto.Kallisto.READ_HITS_HEADER)
+    summary_writer.writerow(kallisto.Kallisto.SUMMARY_HEADER)
+
+    for target in sorted(targets):
+        target_dir = os.path.join(str(work_dir), target)
+        if not os.path.isdir(target_dir):
+            continue
+        taxonomy_lineage, taxonomy_name = kallisto.Kallisto._taxonomy_for_hit(
+            target, tax_map, taxonomy_map is not None
+        )
+        for root, dirs, filenames in os.walk(target_dir):
+            dirs[:] = sorted(dirs)
+            for filename in sorted(filenames):
+                if filename.lower().endswith('.fastq.gz'):
+                    fastq_path = os.path.join(root, filename)
+                    for read_id, sequence_length in kallisto.Kallisto._iter_fastq_records(fastq_path):
+                        read_hits_writer.writerow((read_id, target))
+                        summary_writer.writerow(
+                            (sample_id, read_id, target, taxonomy_lineage, taxonomy_name, sequence_length)
+                        )
+
+    return summary_buf.getvalue(), read_hits_buf.getvalue()
+
+
+@pytest.mark.parametrize('input_kind', ['fastq', 'bam'])
+@pytest.mark.parametrize('protein', [False, True])
+def test_summary_and_extract_match_kb_extract(tmp_path, kallisto_inputs, kallisto_bam, input_kind, protein):
+    reads = kallisto_inputs['fastq'] if input_kind == 'fastq' else kallisto_bam
+    taxonomy_map = tmp_path / 'taxonomy.csv'
+    taxonomy_map.write_text(
+        'palmDB_ID,palmDB_ID,tax_level_1,tax_level_2,strand\n'
+        'u100031,u100031,Viruses,Coronaviridae,+\n'
+    )
+
+    count_dir = tmp_path / 'count'
+    summary_dir = tmp_path / 'summary'
+    extract_dir = tmp_path / 'extract'
+
+    count_argv = [
+        '--index', kallisto_inputs['index'],
+        '--t2g', kallisto_inputs['t2g'],
+        '--technology', 'bulk',
+        '--parity', 'single',
+        '--sample-id', 'parity-sample',
+        '--threads', '2',
+        '--out_dir', str(count_dir),
+    ]
+    if protein:
+        count_argv.append('--protein')
+    count_argv.append(reads)
+    _run_metagenomics(metagenomics.parser_kallisto, count_argv, cwd=str(tmp_path))
+
+    shared_argv = [
+        '--bus', str(count_dir / 'output.bus'),
+        '--ecmap', str(count_dir / 'matrix.ec'),
+        '--txnames', str(count_dir / 'transcripts.txt'),
+        '--read-order', str(count_dir / 'read_order.json'),
+        '--h5ad', str(count_dir / 'adata.h5ad'),
+        '--t2g', kallisto_inputs['t2g'],
+        '--threshold', '1',
+    ]
+    _run_metagenomics(
+        metagenomics.parser_kallisto_read_summary,
+        shared_argv + [
+            '--out_dir', str(summary_dir),
+            '--sample-id', 'parity-sample',
+            '--id-to-tax-map', str(taxonomy_map),
+            '--taxonomy-level', 'deepest',
+            reads,
+        ],
+        cwd=str(tmp_path),
+    )
+    _run_metagenomics(
+        metagenomics.parser_kallisto_extract,
+        shared_argv + ['--out_dir', str(extract_dir), reads],
+        cwd=str(tmp_path),
+    )
+
+    targets = kallisto.Kallisto().extract_hit_ids_from_h5ad(str(count_dir / 'adata.h5ad'), threshold=1)
+    if not targets:
+        assert (summary_dir / 'summary.tsv').read_text() == (
+            'SAMPLE_ID\tREAD_ID\tDB_ID\tTAXONOMY_LINEAGE\tTAXONOMY_NAME\tSEQUENCE_LENGTH\n'
+        )
+        assert (summary_dir / 'read_hits.tsv').read_text() == 'read_id\tdb_hit_id\n'
+        assert os.listdir(extract_dir) == []
+        assert not protein
+        return
+
+    kb_dir = tmp_path / 'kb'
+    if input_kind == 'fastq':
+        ref_summary, ref_read_hits = _kb_extract_reference(
+            kallisto_inputs['fastq'],
+            kallisto_inputs['index'],
+            kallisto_inputs['t2g'],
+            targets,
+            kb_dir,
+            protein,
+            'parity-sample',
+            str(taxonomy_map),
+            'deepest',
+        )
+    else:
+        with kallisto.Kallisto()._count_fastq(kallisto_bam) as fq:
+            ref_summary, ref_read_hits = _kb_extract_reference(
+                fq,
+                kallisto_inputs['index'],
+                kallisto_inputs['t2g'],
+                targets,
+                kb_dir,
+                protein,
+                'parity-sample',
+                str(taxonomy_map),
+                'deepest',
+            )
+
+    assert (summary_dir / 'summary.tsv').read_text() == ref_summary
+    assert (summary_dir / 'read_hits.tsv').read_text() == ref_read_hits
+    assert sorted(os.listdir(extract_dir)) == sorted(targets)
+    for target in targets:
+        with gzip.open(extract_dir / target / '1.fastq.gz', 'rb') as inf:
+            got_bytes = inf.read()
+        kb_fastq = kb_dir / target / '1.fastq.gz'
+        if kb_fastq.exists():
+            with gzip.open(kb_fastq, 'rb') as inf:
+                want_bytes = inf.read()
+        else:
+            want_bytes = b''
+        assert got_bytes == want_bytes
+
+    if protein:
+        assert len((summary_dir / 'summary.tsv').read_text().splitlines()) > 1
+
+
+def test_count_with_read_numbers_matches_plain_kb_count(tmp_path, kallisto_inputs):
+    new_dir = tmp_path / 'new'
+    ref_dir = tmp_path / 'ref'
+    _run_metagenomics(
+        metagenomics.parser_kallisto,
+        [
+            '--index', kallisto_inputs['index'],
+            '--t2g', kallisto_inputs['t2g'],
+            '--technology', 'bulk',
+            '--parity', 'single',
+            '--protein',
+            '--threads', '2',
+            '--out_dir', str(new_dir),
+            kallisto_inputs['fastq'],
+        ],
+        cwd=str(tmp_path),
+    )
+    subprocess.run(
+        [
+            'kb', 'count',
+            '-i', kallisto_inputs['index'],
+            '-g', kallisto_inputs['t2g'],
+            '-x', 'bulk',
+            '--parity', 'single',
+            '-t', '2',
+            '--h5ad',
+            '--aa',
+            '-o', str(ref_dir),
+            kallisto_inputs['fastq'],
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    ref_h5ads = list((ref_dir / 'counts_unfiltered').glob('*.h5ad'))
+    assert len(ref_h5ads) == 1
+    ref_ad = anndata.read_h5ad(str(ref_h5ads[0]))
+    new_ad = anndata.read_h5ad(str(new_dir / 'adata.h5ad'))
+    assert list(new_ad.var_names) == list(ref_ad.var_names)
+    new_x = new_ad.X.toarray() if hasattr(new_ad.X, 'toarray') else new_ad.X
+    ref_x = ref_ad.X.toarray() if hasattr(ref_ad.X, 'toarray') else ref_ad.X
+    assert np.array_equal(new_x, ref_x)
+
+
+def test_read_summary_rejects_mismatched_reads(tmp_path, kallisto_inputs, kallisto_bam):
+    count_dir = tmp_path / 'count'
+    _run_metagenomics(
+        metagenomics.parser_kallisto,
+        [
+            '--index', kallisto_inputs['index'],
+            '--t2g', kallisto_inputs['t2g'],
+            '--technology', 'bulk',
+            '--parity', 'single',
+            '--protein',
+            '--threads', '2',
+            '--out_dir', str(count_dir),
+            kallisto_inputs['fastq'],
+        ],
+        cwd=str(tmp_path),
+    )
+    with pytest.raises(ValueError, match='differ from the reads the count step aligned'):
+        _run_metagenomics(
+            metagenomics.parser_kallisto_read_summary,
+            [
+                '--bus', str(count_dir / 'output.bus'),
+                '--ecmap', str(count_dir / 'matrix.ec'),
+                '--txnames', str(count_dir / 'transcripts.txt'),
+                '--read-order', str(count_dir / 'read_order.json'),
+                '--h5ad', str(count_dir / 'adata.h5ad'),
+                '--t2g', kallisto_inputs['t2g'],
+                '--out_dir', str(tmp_path / 'summary'),
+                kallisto_bam,
+            ],
+            cwd=str(tmp_path),
+        )
 
 
 def test_kallisto_ref_builds_index(kallisto_ref_result):
