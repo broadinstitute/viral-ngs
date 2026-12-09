@@ -49,6 +49,10 @@ jobs:
       # Exposed so the downstream jobs can gate on them.
       cve_ids:   ${{ steps.triage.outputs.cve_ids }}
       test_mode: ${{ steps.triage.outputs.test_mode }}
+      # Open issues that only a refetch from the Ubuntu archive can fix, and the subset
+      # the apt probe found a published fix for. See the `backlog` step.
+      waiting_ids:    ${{ steps.backlog.outputs.waiting_ids }}
+      actionable_ids: ${{ steps.backlog.outputs.actionable_ids }}
     permissions:
       contents: read
       packages: read
@@ -193,6 +197,62 @@ jobs:
               --out .cve-fix-context/conda-availability.json; then
             echo "::error::conda availability probe failed — triage will proceed without it"
           fi
+
+      # Which already-open `cve` issues are stuck on Ubuntu, and has Ubuntu published
+      # the fix yet? Only a refetch can fix an os-package finding, so until the archive
+      # offers a new enough candidate the fix agent has nothing to propose and must not
+      # count the issue against its all-or-nothing confidence bar.
+      #
+      # The question is asked in the image the baseimage builds FROM, which is where the
+      # real `apt-get upgrade` runs, rather than against an advisory feed: that is the
+      # only answer that predicts what a rebuild would actually fetch.
+      - name: Check the open cve issues against this scan
+        id: backlog
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          issues="$RUNNER_TEMP/open-cve-issues.json"
+          gh issue list --repo "$GITHUB_REPOSITORY" --label cve --state open --limit 200 \
+            --json number,title,author,labels > "$issues"
+          mkdir -p cve-backlog
+          python3 .github/scripts/cve_pipeline.py backlog \
+            --trivy-json trivy-results.json --issues-json "$issues" \
+            --waiting-pkgs-out "$RUNNER_TEMP/waiting-pkgs.txt" --out cve-backlog/backlog.json
+
+          # Package names and fixed versions were validated as Debian-shaped by `backlog`
+          # before reaching this loop.
+          if [ -s "$RUNNER_TEMP/waiting-pkgs.txt" ]; then
+            base=$(awk 'toupper($1) == "FROM" { print $2; exit }' docker/Dockerfile.baseimage)
+            echo "::notice::Asking apt in $base whether Ubuntu has published fixes for:"
+            cat "$RUNNER_TEMP/waiting-pkgs.txt"
+            if docker run --rm -i --user root --entrypoint /bin/bash "$base" -c '
+                set -eu
+                apt-get update -qq >/dev/null
+                while read -r name fixed; do
+                  candidate=$(apt-cache policy "$name" 2>/dev/null | sed -n "s/^ *Candidate: *//p")
+                  case "$candidate" in ""|"(none)") continue ;; esac
+                  if dpkg --compare-versions "$candidate" ge "$fixed"; then echo "$name $fixed $candidate"; fi
+                done' < "$RUNNER_TEMP/waiting-pkgs.txt" > "$RUNNER_TEMP/published.txt"; then
+              python3 .github/scripts/cve_pipeline.py backlog \
+                --trivy-json trivy-results.json --issues-json "$issues" \
+                --published "$RUNNER_TEMP/published.txt" --out cve-backlog/backlog.json
+            else
+              echo "::warning::The apt probe failed; no open os-package issue is actionable this run"
+            fi
+          fi
+          {
+            echo "waiting_ids=$(jq -r '.waiting_ids | join(" ")' cve-backlog/backlog.json)"
+            echo "actionable_ids=$(jq -r '.actionable_ids | join(" ")' cve-backlog/backlog.json)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload the cve issue backlog
+        if: always() && steps.backlog.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: cve-backlog
+          path: cve-backlog/backlog.json
 
       - name: Upload conda availability probe as artifact
         if: steps.triage.outputs.cve_ids != '' && always()
@@ -553,6 +613,85 @@ jobs:
           fi
 
   # ============================================================================
+  # WAITING-ON-UPSTREAM STATE — downstream of `scan`. Marks the open `cve` issues
+  # that only an archive refetch can fix, so a human reading the issue knows why
+  # nothing is happening. No agent runs here: this job holds `issues: write`.
+  #
+  # The label IS the state, so this is idempotent and comments only on a change:
+  # an issue already labelled is left alone, however many days it waits.
+  # ============================================================================
+  update-cve-issue-state:
+    needs: scan
+    runs-on: ubuntu-latest
+    if: |
+      !cancelled()
+      && needs.scan.result == 'success'
+      && needs.scan.outputs.test_mode != 'true'
+      && (github.event.inputs.dry_run || 'false') != 'true'
+      && (needs.scan.outputs.waiting_ids != '' || needs.scan.outputs.actionable_ids != '')
+    permissions:
+      issues: write
+    steps:
+      - name: Download the cve issue backlog from the scan job
+        uses: actions/download-artifact@v8
+        with:
+          name: cve-backlog
+          path: cve-backlog
+
+      - name: Mark what waits on Ubuntu, unmark what no longer does
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh label create waiting-upstream --repo "$REPO" --color FBCA04 \
+            --description "Fix exists but Ubuntu has not published it yet" 2>/dev/null || true
+
+          # Actionable first: an issue promoted this run must lose the label even though
+          # it is still listed under `waiting` (the apt probe refines, it does not remove).
+          actionable=$(jq -r '[.actionable[].number] | join(" ")' cve-backlog/backlog.json)
+          labelled() {
+            [ "$(gh issue view "$1" --repo "$REPO" --json labels \
+                   --jq '[.labels[].name] | index("waiting-upstream") != null')" = true ]
+          }
+          for n in $actionable; do
+            if labelled "$n"; then
+              echo "::notice::#$n is actionable now — removing waiting-upstream"
+              gh issue edit "$n" --repo "$REPO" --remove-label waiting-upstream
+            fi
+          done
+
+          # Then everything still waiting that is not already marked.
+          jq -r --arg skip "$actionable" '
+            ($skip | split(" ")) as $done
+            | .waiting[] | select(.number as $n | ($done | index($n | tostring)) | not)
+            | [.number, ([.packages[] | "`\(.name)` ≥ \(.fixed | join(" or "))"] | join(", "))]
+            | @tsv' cve-backlog/backlog.json > waiting.tsv
+          while IFS=$'\t' read -r number packages; do
+            [ -n "$number" ] || continue
+            if labelled "$number"; then
+              continue    # already marked; say nothing
+            fi
+            echo "::notice::#$number waits on the Ubuntu archive — labelling and commenting once"
+            gh issue edit "$number" --repo "$REPO" --add-label waiting-upstream
+            gh issue comment "$number" --repo "$REPO" --body "$(cat <<COMMENT
+          Every finding on this issue is an Ubuntu package, so no requirements pin can fix
+          it — only a refetch from the archive, once Ubuntu publishes.
+
+          Needs: $packages
+
+          Today's scan asked \`apt-cache policy\` inside the image the baseimage builds
+          \`FROM\` and found no candidate that new. The scheduled scan re-checks every day
+          and will open a fix PR (bumping \`ARG REBUILD_EPOCH\`) on the day it is published.
+          Nothing needs doing until then; this issue is excluded from the auto-fix agent's
+          batch meanwhile, so it does not block fixes for other CVEs.
+
+          <!-- posted by container-scan.yml; the waiting-upstream label is the state -->
+          COMMENT
+          )"
+          done < waiting.tsv
+
+  # ============================================================================
   # CVE AUTO-FIX PR JOB — downstream of `scan`. When the scan job filed new
   # `cve`-labeled issues, hand the full set of currently-open CVE issues to
   # Claude Sonnet 5.5 (on Vertex AI) and ask it whether *all* of them can be
@@ -576,6 +715,10 @@ jobs:
     # After file-issues, so this run's new issues are among the open ones. triage and
     # file-issues are skipped when the scan found nothing new, which force_fix_pr
     # allows; a failure in either still stops this job.
+    #
+    # actionable_ids is why an issue filed weeks ago still gets a PR: once filed, a CVE
+    # is no longer "new", so cve_ids alone would never name it again and nothing would
+    # revisit it. The apt probe promotes it the day Ubuntu publishes the fix.
     needs: [scan, triage, file-issues]
     runs-on: ubuntu-latest
     if: |
@@ -585,7 +728,7 @@ jobs:
       && contains(fromJSON('["success", "skipped"]'), needs.file-issues.result)
       && (
         (
-          needs.scan.outputs.cve_ids != ''
+          (needs.scan.outputs.cve_ids != '' || needs.scan.outputs.actionable_ids != '')
           && needs.scan.outputs.test_mode != 'true'
           && (github.event.inputs.dry_run    || 'false') != 'true'
           && (github.event.inputs.skip_fix_pr || 'false') != 'true'
@@ -619,6 +762,16 @@ jobs:
         with:
           name: trivy-mega-scheduled
           path: .
+
+      # Which issues are stuck on Ubuntu (not the agent's to fix) and which the apt probe
+      # found a published fix for (fix shape (d)). Soft: without it the agent sees no
+      # `actionable` list and proposes no epoch bump, which is the safe direction.
+      - name: Download the cve issue backlog from the scan job
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: cve-backlog
+          path: .cve-fix-context
 
       - name: Gather context for Claude (open issues + in-flight fix PRs)
         id: context
@@ -798,6 +951,19 @@ jobs:
                `https://api.anaconda.org/package/conda-forge/<pkg>` and say in the
                PR body that you verified availability yourself.
 
+            5. `.cve-fix-context/backlog.json` — **the authoritative answer to "can a
+               refetch fix this?"**, for findings that are Ubuntu packages. Computed by
+               asking `apt-cache policy` inside the image the baseimage builds FROM,
+               which is where the real `apt-get upgrade` runs.
+                 - `actionable` — every Ubuntu package this issue names already has a
+                   new enough candidate in the archive. These, and only these, may be
+                   fixed by fix shape (d), a `REBUILD_EPOCH` bump. One bump fixes all of
+                   them at once, so propose it once however many issues are listed.
+                 - `waiting` — the archive has not published a fix yet. See "Issues that
+                   are not yours to fix" below.
+               If this file is absent the probe failed: treat every os-package issue as
+               `waiting` and propose no epoch bump.
+
             ## Maintainer guidance in issue comments
 
             The `comments` array on each issue has already been filtered to repo
@@ -868,6 +1034,29 @@ jobs:
             least one existing entry already accepts a CVE for the same class of
             reason. Cite the existing entry as precedent, and state which scoping
             key you used and why.
+
+            **(d) Bump `ARG REBUILD_EPOCH` in `docker/Dockerfile.baseimage`** to the
+            current UTC datetime (`YYYY-MM-DDTHH:MM:SSZ`). Acceptable **only** when the
+            issue is listed under `actionable` in `.cve-fix-context/backlog.json`, which
+            means every Ubuntu package it names already has a new enough candidate in the
+            archive. Nothing else in the file may change, and in particular you must not
+            touch an `apt-get` line: `apt-get upgrade` upgrades every installed package
+            already, so naming packages there fixes nothing. The bump is what busts the
+            Docker layer cache so the build refetches; `cve-fix-pr-open` rejects a patch
+            that edits an apt command.
+
+            ## Issues that are not yours to fix
+
+            `.cve-fix-context/backlog.json` lists under `waiting` the open issues whose
+            every finding is an Ubuntu package that the archive has **not** yet published
+            a fix for. Nothing can be proposed for them: a requirements pin cannot fix an
+            os-package, and a rebuild would refetch the same vulnerable version.
+
+            **They are not part of your batch. Ignore them entirely.** Do not count them
+            against the all-or-nothing rule below, and do not SKIP on their account —
+            the scan re-probes them every day and will promote them to `actionable` on
+            the day Ubuntu publishes. Name them in PROCEED.md under "Not assessed" so a
+            human can see they were considered.
 
             **If ANY open CVE issue requires:**
             - a novel mitigation pattern with no precedent,
@@ -1208,6 +1397,22 @@ jobs:
           fi
           if git diff --cached --quiet; then
             echo "::error::The agent wrote PROCEED.md but changed no files — it declared a fix without making one"
+            exit 1
+          fi
+          # No package names appended to an `apt-get upgrade` line. That was the old fix
+          # shape and it fixes nothing: `apt-get upgrade` upgrades every installed package
+          # whether or not names follow it. What appending did was change the RUN command
+          # string, busting the Docker layer cache -- which ARG REBUILD_EPOCH now does
+          # on purpose and legibly. Narrow on purpose: it matches only an added line that
+          # gives `apt-get upgrade` a package list, so a bare `apt-get upgrade -y` and
+          # unrelated edits in the same RUN block (1e1eadef, which dropped pebble) pass.
+          apt_appends=$(git diff --cached -U0 -- 'docker/Dockerfile.*' \
+            | grep -E '^\+.*apt-get[[:space:]]+upgrade([[:space:]]+-[A-Za-z-]+)*[[:space:]]+[A-Za-z0-9]' \
+            || true)
+          if [ -n "$apt_appends" ]; then
+            echo "::error::Auto-fix diff appends package names to an apt-get upgrade line — refusing to open a PR"
+            echo "$apt_appends" | sed 's/^/  /'
+            echo "::notice::To force a refetch, bump ARG REBUILD_EPOCH in docker/Dockerfile.baseimage instead"
             exit 1
           fi
           # Secret scan (defence-in-depth) of everything this job publishes: the diff,
