@@ -15,6 +15,12 @@ so the matching rules are unit-tested instead of living in inline bash.
             publishes. Given --published (the apt probe's answer), an issue whose every
             affected package now has a new enough candidate becomes `actionable`, and the
             fix agent is asked for a REBUILD_EPOCH bump.
+  supersedes
+            Which open auto-fix PRs a newly opened one provably replaces: every issue
+            they close is closed by the new PR too, their number is lower, and their
+            branch is one this workflow created. Checked rather than assumed, so a
+            maintainer is never told a PR is obsolete while it still carries the only
+            fix for something.
   names     Exit 0 if --text names --id as a whole ID, 1 if not: the file-issues job's
             check that an issue title will be recognized by new-ids.
   pr-title  Title for the auto-fix PR. Uses the agent's TITLE.txt when it is one line of
@@ -29,6 +35,8 @@ Usage:
     cve_pipeline.py backlog --trivy-json trivy-results.json \\
         --issues-json open-cve-issues.json --waiting-pkgs-out waiting-pkgs.txt \\
         --out backlog.json
+    cve_pipeline.py supersedes --new-pr 1234 --new-body PROCEED.md \\
+        --open-prs-json open-fix-prs.json --out superseded.txt
     cve_pipeline.py names --id CVE-2026-1123 --text "$title"
     cve_pipeline.py pr-title --title-file .claude-fix-pr/TITLE.txt \\
         --pr-body .claude-fix-pr/PROCEED.md \\
@@ -157,9 +165,16 @@ def backlog(issues, report, published=None, out=sys.stdout):
 
     published is {(package, fixed version): candidate} from the apt probe, or None if the
     probe did not run. An issue is `actionable` only when EVERY package it names has a
-    candidate at least as new as a fixed version, and none of its findings is unfixable:
-    a rebuild that clears only some of an issue's packages leaves the finding in the
-    scan, so the PR's own CI would fail and its `Closes` would shut a live issue.
+    candidate at least as new as every fixed version it carries: a rebuild that clears
+    only some of an issue's packages leaves a fixable finding in the scan, so the PR's own
+    CI would fail and its `Closes` would shut a live issue.
+
+    A finding Trivy reports with no FixedVersion at all is recorded under `unfixed` and
+    does NOT block promotion. docker.yml's gating scan sets `ignore-unfixed: true`, so
+    such a finding never fails CI -- while the issue's other packages do. Blocking on it
+    would hold the whole repo red with the one fix for it disabled. `unparseable` (a fix
+    exists but the name or version is not Debian-shaped, so the probe was never asked)
+    does block: there we genuinely do not know.
 
     The two lists are disjoint. An issue is in exactly one of them, or in neither when
     the fix agent can still handle it the usual way.
@@ -182,30 +197,38 @@ def backlog(issues, report, published=None, out=sys.stdout):
         matched = [(is_os, vuln) for names, is_os, vuln in findings if names & wanted]
         if not matched or not all(is_os for is_os, _ in matched):
             continue
-        packages, unfixable = {}, []
+        packages, unfixed, unparseable = {}, [], []
         for _, vuln in matched:
             name = vuln.get('PkgName') or ''
-            fixed = [v.strip() for v in (vuln.get('FixedVersion') or '').split(',')]
+            raw = (vuln.get('FixedVersion') or '').strip()
+            fixed = [v.strip() for v in raw.split(',')]
             fixed = [v for v in fixed if DEB_VERSION.fullmatch(v)]
             if DEB_NAME.fullmatch(name) and fixed:
                 versions = packages.setdefault(name, [])
                 versions.extend(v for v in fixed if v not in versions)
-            elif name not in unfixable:
-                # No fixed version Ubuntu could publish, or a name/version we refuse to
-                # hand the probe. Either way a refetch cannot clear this finding, so the
-                # issue can never be actionable -- promoting it would open a PR whose own
-                # Trivy gate still fails, and whose `Closes` would shut an issue that is
-                # still live.
-                unfixable.append(name)
+            elif not raw:
+                # Ubuntu has published no fix for this one. It does NOT block a rebuild:
+                # docker.yml's gating scan sets `ignore-unfixed: true`, so an unfixed
+                # finding never fails CI. Blocking on it would leave the issue's *other*
+                # packages -- which do fail CI -- unfixable for good.
+                if name not in unfixed:
+                    unfixed.append(name)
+            elif name not in unparseable:
+                # A fix exists, but the name or version is not Debian-shaped and we will
+                # not hand it to `apt-cache policy`. We cannot tell whether a refetch
+                # would clear it, so it does block: promoting on a guess would open a PR
+                # whose own Trivy gate still fails on a fixable finding.
+                unparseable.append(name)
         # Validated, not raw: these reach $GITHUB_OUTPUT, and a finding matched only
         # through VendorIDs need not carry a well-formed VulnerabilityID of its own.
         vuln_ids = sorted({vid for _, vuln in matched
                            if ADVISORY_ID.fullmatch(vid := (vuln.get('VulnerabilityID') or ''))})
         entry = {'number': issue['number'], 'ids': ids, 'vuln_ids': vuln_ids,
                  'packages': [{'name': n, 'fixed': f} for n, f in sorted(packages.items())],
-                 'unfixable': sorted(n for n in unfixable if n)}
+                 'unfixed': sorted(n for n in unfixed if n),
+                 'unparseable': sorted(n for n in unparseable if n)}
         candidates = []
-        if published and packages and not unfixable:
+        if published and packages and not unparseable:
             for name, fixed in sorted(packages.items()):
                 # EVERY fixed version this package carries, not any one of them. A title
                 # can name two advisories against one package ("incomplete fix for ..."),
@@ -222,23 +245,65 @@ def backlog(issues, report, published=None, out=sys.stdout):
         # on `actionable`, so an issue in both would be a contradiction.
         if candidates:
             actionable.append({'number': issue['number'], 'ids': ids, 'vuln_ids': vuln_ids,
-                               'published': candidates})
+                               'published': candidates,
+                               'unfixed': sorted(n for n in unfixed if n)})
         else:
             waiting.append(entry)
 
     for entry in sorted(waiting + actionable, key=lambda e: e['number']):
         if 'published' in entry:
             state = 'actionable: ' + ', '.join(f'{p["name"]}={p["candidate"]}' for p in entry['published'])
-        elif entry['unfixable']:
-            state = 'waiting, and no fix exists for ' + ', '.join(entry['unfixable'])
+        elif entry['unparseable']:
+            state = 'waiting; cannot check ' + ', '.join(entry['unparseable'])
+        elif not entry['packages']:
+            state = 'waiting, and no fix exists for ' + ', '.join(entry['unfixed'])
         else:
             state = 'waiting on the archive'
+        if entry['unfixed'] and entry.get('packages'):
+            state += ' (no fix published for ' + ', '.join(entry['unfixed']) + ')'
         print(f'  #{entry["number"]} {",".join(entry["ids"])}: {state}', file=out)
     annotate(out, 'notice', f'{len(waiting)} open cve issue(s) wait on an Ubuntu package; '
                             f'{len(actionable)} now have a published fix')
     return {'waiting': waiting, 'actionable': actionable,
             'waiting_ids': sorted({v for e in waiting for v in e['vuln_ids']}),
             'actionable_ids': sorted({v for e in actionable for v in e['vuln_ids']})}
+
+
+def superseded_prs(new_number, new_body, open_prs, out=sys.stdout):
+    """Which open auto-fix PRs the new PR provably replaces.
+
+    An auto-fix PR is replaced only when every issue it closes is also closed by the new
+    one. The workflow used to assume that, because the prompt tells the agent to cover an
+    open PR's issues too -- but that is an instruction to a model, not a guarantee. Two
+    runs can produce overlapping-but-incomparable sets (the agent judges one issue
+    unfixable today), and telling a maintainer their PR is superseded when it is not
+    invites them to close the only PR carrying a fix.
+
+    Two further guards:
+      - `number < new_number`, so two overlapping runs cannot each declare the other
+        obsolete. The older proposal never supersedes the newer.
+      - `cve-fix/` branch prefix, so a PR a maintainer wrote and labelled `cve-fix` by
+        hand is never touched. Only branches this workflow created qualify.
+    """
+    new_closes = {int(n) for n in CLOSING_REF.findall(new_body or '')}
+    replaced = []
+    for pr in sorted(open_prs, key=lambda p: p.get('number', 0)):
+        number = pr.get('number')
+        if not isinstance(number, int) or number >= new_number:
+            continue
+        if not str(pr.get('headRefName') or '').startswith('cve-fix/'):
+            annotate(out, 'notice', f'#{number} is labelled cve-fix but was not opened by '
+                                    f'this workflow; leaving it alone')
+            continue
+        closes = {int(n) for n in CLOSING_REF.findall(pr.get('body') or '')}
+        if closes and closes <= new_closes:
+            replaced.append(number)
+            print(f'  #{number} closes {sorted(closes)}: superseded by #{new_number}', file=out)
+        else:
+            missing = sorted(closes - new_closes) or ['nothing it names']
+            print(f'  #{number} closes {sorted(closes)}: NOT superseded, '
+                  f'#{new_number} leaves {missing}', file=out)
+    return replaced
 
 
 def issue_package(title):
@@ -342,6 +407,12 @@ def main(argv=None):
     p.add_argument('--published', help="the apt probe's '<package> <fixed> <candidate>' lines")
     p.add_argument('--waiting-pkgs-out', help="written with the '<package> <fixed>' lines to probe")
     p.add_argument('--out', required=True, help='written with the backlog as JSON')
+    p = commands.add_parser('supersedes', help='open auto-fix PRs the new PR provably replaces')
+    p.add_argument('--new-pr', required=True, type=int, help="the PR just opened")
+    p.add_argument('--new-body', required=True, help="its body, to read `Closes #N` from")
+    p.add_argument('--open-prs-json', required=True,
+                   help='open cve-fix PRs: [{number, body, headRefName}]')
+    p.add_argument('--out', required=True, help='written with the PR numbers, one per line')
     p = commands.add_parser('names', help='exit 0 if --text names --id as a whole ID')
     p.add_argument('--id', required=True, dest='advisory_id')
     p.add_argument('--text', required=True)
@@ -354,6 +425,17 @@ def main(argv=None):
 
     if args.command == 'names':
         return 0 if mentions(args.text, args.advisory_id) else 1
+    if args.command == 'supersedes':
+        with open(args.new_body) as f:
+            new_body = f.read()
+        with open(args.open_prs_json) as f:
+            open_prs = json.load(f)
+        replaced = superseded_prs(args.new_pr, new_body, open_prs, sys.stdout)
+        annotate(sys.stdout, 'notice',
+                 f'{len(replaced)} open auto-fix PR(s) superseded by #{args.new_pr}')
+        with open(args.out, 'w') as f:
+            f.write(''.join(f'{n}\n' for n in replaced))
+        return 0
     with open(args.issues_json) as f:
         issues = json.load(f)
     if args.command == 'backlog':

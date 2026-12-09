@@ -351,27 +351,38 @@ class BacklogTest(unittest.TestCase):
         self.assertEqual(b['waiting'][0]['packages'],
                          [{'name': 'libok2', 'fixed': ['1:1.1~rc1+dfsg-2ubuntu0.1']}])
 
-    def test_an_issue_whose_every_package_was_dropped_still_waits(self):
-        # Nothing survives to probe, but the agent still cannot fix it, so it must stay
-        # out of the batch rather than counting against the all-or-nothing bar.
+    def test_a_name_we_refuse_to_probe_is_unparseable_and_blocks(self):
+        # A fix exists, but the name is not Debian-shaped so it never reached the probe.
+        # We cannot tell whether a refetch would clear it, and the finding is fixable, so
+        # it would still fail the PR's own Trivy gate. Block.
         scan = os_scan(os_finding('CVE-2026-4449', 'evil;touch x', '1.0', '1.1'))
         b, _ = self.backlog([cve_issue(1192, '[CVE-2026-4449] evil: bug')], scan)
         self.assertEqual(self.numbers(b['waiting']), [1192])
-        self.assertEqual((b['waiting'][0]['packages'], b['waiting'][0]['unfixable']),
+        self.assertEqual((b['waiting'][0]['packages'], b['waiting'][0]['unparseable']),
                          ([], ['evil;touch x']))
 
-    def test_a_finding_with_no_fixed_version_blocks_promotion(self):
-        # Trivy's scheduled report includes unfixed findings. A refetch cannot clear one,
-        # so an issue carrying it must never become actionable -- a PR closing it would
-        # shut a live issue, and its own Trivy gate would still fail.
+    def test_a_finding_with_no_fixed_version_does_not_block_promotion(self):
+        # docker.yml's gating scan sets `ignore-unfixed: true`, so a finding Ubuntu has
+        # published no fix for never fails CI. Blocking on it would leave the issue's
+        # OTHER package -- which does fail CI -- unfixable for good, holding the whole
+        # repo red with the one mechanism that would clear it switched off.
         scan = os_scan(os_finding('CVE-2026-4451', 'libfoo1', '1.0', '1.0-1ubuntu0.1'),
                        os_finding('CVE-2026-4451', 'libbar1', '2.0', ''))
         issues = [cve_issue(1196, '[CVE-2026-4451] libfoo1: bug')]
         published = {('libfoo1', '1.0-1ubuntu0.1'): '1.0-1ubuntu0.1'}
         b, _ = self.backlog(issues, scan, published=published)
-        self.assertEqual((b['actionable'], b['actionable_ids']), ([], []))
-        self.assertEqual(self.numbers(b['waiting']), [1196])
-        self.assertEqual(b['waiting'][0]['unfixable'], ['libbar1'])
+        self.assertEqual(self.numbers(b['actionable']), [1196])
+        # ... and the remainder is carried through, so the PR can say what it leaves.
+        self.assertEqual(b['actionable'][0]['unfixed'], ['libbar1'])
+
+    def test_an_issue_with_nothing_fixable_at_all_stays_waiting(self):
+        # No package to publish, so no rebuild will ever change anything here.
+        scan = os_scan(os_finding('CVE-2026-4452', 'libbar1', '2.0', ''))
+        b, _ = self.backlog([cve_issue(1197, '[CVE-2026-4452] libbar1: bug')], scan,
+                            published={('libbar1', '2.0'): '2.0'})
+        self.assertEqual(self.numbers(b['waiting']), [1197])
+        self.assertEqual((b['waiting'][0]['packages'], b['waiting'][0]['unfixed']),
+                         ([], ['libbar1']))
 
     def test_waiting_and_actionable_are_disjoint(self):
         # The prompt tells the agent to ignore `waiting` and to act on `actionable`;
@@ -471,6 +482,61 @@ class ParsePublishedTest(unittest.TestCase):
             parsed, out = self.parse('apt 3.2.1ubuntu0.1\napt 1.0 1.1 extra\nlibok1 1.0 1.1\n')
         self.assertEqual(parsed, {('libok1', '1.0'): '1.1'})
         self.assertEqual(out.count('::warning::Ignoring a malformed apt probe line'), 2)
+
+
+def fix_pr(number, closes, branch=None):
+    """An open auto-fix PR as `gh pr list --json number,body,headRefName` gives it."""
+    body = '## Closes\n\n' + ''.join(f'Closes #{n}\n' for n in closes)
+    return {'number': number, 'body': body,
+            'headRefName': branch if branch is not None else f'cve-fix/2026-12-01-{number}'}
+
+
+class SupersededPrsTest(unittest.TestCase):
+    def superseded(self, new_number, closes, open_prs):
+        out = io.StringIO()
+        body = ''.join(f'Closes #{n}\n' for n in closes)
+        return cp.superseded_prs(new_number, body, open_prs, out), out.getvalue()
+
+    def test_a_pr_whose_every_issue_the_new_one_closes_is_superseded(self):
+        got, _ = self.superseded(600, [1, 2, 3], [fix_pr(500, [1, 2])])
+        self.assertEqual(got, [500])
+
+    def test_an_identical_set_is_superseded(self):
+        got, _ = self.superseded(600, [1, 2], [fix_pr(500, [1, 2])])
+        self.assertEqual(got, [500])
+
+    def test_a_pr_closing_an_issue_the_new_one_leaves_is_not_superseded(self):
+        # The incomparable case: the old PR fixes #3, the new one does not. Telling a
+        # maintainer it is superseded would invite them to close the only PR with that fix.
+        got, log = self.superseded(600, [1, 2, 4], [fix_pr(500, [1, 2, 3])])
+        self.assertEqual(got, [])
+        self.assertIn('NOT superseded', log)
+        self.assertIn('[3]', log)
+
+    def test_a_newer_pr_is_never_superseded_by_an_older_one(self):
+        # Two overlapping runs: without the number guard each marks the other obsolete.
+        got, _ = self.superseded(500, [1, 2], [fix_pr(600, [1])])
+        self.assertEqual(got, [])
+
+    def test_a_hand_written_pr_carrying_the_label_is_left_alone(self):
+        got, log = self.superseded(600, [1, 2], [fix_pr(500, [1], branch='danny/fix-libfoo')])
+        self.assertEqual(got, [])
+        self.assertIn('not opened by this workflow', log)
+
+    def test_a_pr_that_closes_nothing_is_left_alone(self):
+        # No Closes lines means we cannot prove anything about it.
+        got, _ = self.superseded(600, [1, 2], [fix_pr(500, [])])
+        self.assertEqual(got, [])
+
+    def test_other_closing_keywords_count(self):
+        # GitHub closes on fixes/resolves too, and a maintainer may have edited the body.
+        pr = {'number': 500, 'body': 'Fixes #1\nresolves #2', 'headRefName': 'cve-fix/x-500'}
+        got, _ = self.superseded(600, [1, 2, 3], [pr])
+        self.assertEqual(got, [500])
+
+    def test_several_prs_are_judged_independently(self):
+        got, _ = self.superseded(700, [1, 2], [fix_pr(500, [1]), fix_pr(600, [1, 9])])
+        self.assertEqual(got, [500])
 
 
 class CliTest(unittest.TestCase):
