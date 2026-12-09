@@ -379,6 +379,29 @@ class BacklogTest(unittest.TestCase):
         b, _ = self.backlog([APT_ISSUE], APT_REPORT, published=APT_FIX)
         self.assertEqual((self.numbers(b['waiting']), self.numbers(b['actionable'])), ([], [1144]))
 
+    def test_a_package_is_published_only_when_every_fixed_version_is(self):
+        # One package, two advisories: "[CVE-A] libfoo: incomplete fix for CVE-B" gives the
+        # finding two fixed versions. A candidate new enough for the older one leaves the
+        # newer live, so an any-of test would promote an issue a rebuild cannot clear.
+        issue = cve_issue(1199, '[CVE-2026-700001] libfoo1: incomplete fix for CVE-2026-700002')
+        report = os_scan(os_finding('CVE-2026-700001', 'libfoo1', '1.0', '1.1'),
+                         os_finding('CVE-2026-700002', 'libfoo1', '1.0', '1.2'))
+        half = {('libfoo1', '1.1'): '1.1'}
+        b, _ = self.backlog([issue], report, published=half)
+        self.assertEqual((self.numbers(b['waiting']), self.numbers(b['actionable'])), ([1199], []))
+        both = {('libfoo1', '1.1'): '1.2', ('libfoo1', '1.2'): '1.2'}
+        b, _ = self.backlog([issue], report, published=both)
+        self.assertEqual(self.numbers(b['actionable']), [1199])
+
+    def test_a_finding_without_a_well_formed_id_is_left_out_of_vuln_ids(self):
+        # vuln_ids reaches $GITHUB_OUTPUT. A finding matched through VendorIDs need not
+        # carry a well-formed VulnerabilityID of its own, and must not crash the step.
+        vuln = os_finding('not an id\nactionable_ids=pwned', 'libfoo1', '1.0', '1.1')
+        vuln['VendorIDs'] = ['CVE-2026-700003']
+        issue = cve_issue(1198, '[CVE-2026-700003] libfoo1: something')
+        b, _ = self.backlog([issue], os_scan(vuln))
+        self.assertEqual((self.numbers(b['waiting']), b['waiting_ids']), ([1198], []))
+
     # --- what the apt probe makes actionable ---
 
     def test_without_the_apt_probe_nothing_is_actionable(self):

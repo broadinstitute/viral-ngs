@@ -197,18 +197,25 @@ def backlog(issues, report, published=None, out=sys.stdout):
                 # Trivy gate still fails, and whose `Closes` would shut an issue that is
                 # still live.
                 unfixable.append(name)
-        vuln_ids = sorted({vuln['VulnerabilityID'] for _, vuln in matched})
+        # Validated, not raw: these reach $GITHUB_OUTPUT, and a finding matched only
+        # through VendorIDs need not carry a well-formed VulnerabilityID of its own.
+        vuln_ids = sorted({vid for _, vuln in matched
+                           if ADVISORY_ID.fullmatch(vid := (vuln.get('VulnerabilityID') or ''))})
         entry = {'number': issue['number'], 'ids': ids, 'vuln_ids': vuln_ids,
                  'packages': [{'name': n, 'fixed': f} for n, f in sorted(packages.items())],
                  'unfixable': sorted(n for n in unfixable if n)}
         candidates = []
         if published and packages and not unfixable:
             for name, fixed in sorted(packages.items()):
-                candidate = next((published[(name, f)] for f in fixed if (name, f) in published), None)
-                if candidate is None:
+                # EVERY fixed version this package carries, not any one of them. A title
+                # can name two advisories against one package ("incomplete fix for ..."),
+                # and a candidate new enough for the older one may still be vulnerable to
+                # the newer. The probe only emits a pair whose candidate satisfies it, so
+                # requiring all pairs requires the candidate to satisfy the highest.
+                if any((name, f) not in published for f in fixed):
                     candidates = None
                     break
-                candidates.append({'name': name, 'candidate': candidate})
+                candidates.append({'name': name, 'candidate': published[(name, fixed[0])]})
         else:
             candidates = None
         # The two lists are disjoint: the fix agent is told to ignore `waiting` and to act
