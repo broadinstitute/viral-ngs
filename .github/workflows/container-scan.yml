@@ -647,8 +647,8 @@ jobs:
           gh label create waiting-upstream --repo "$REPO" --color FBCA04 \
             --description "Fix exists but Ubuntu has not published it yet" 2>/dev/null || true
 
-          # Actionable first: an issue promoted this run must lose the label even though
-          # it is still listed under `waiting` (the apt probe refines, it does not remove).
+          # `waiting` and `actionable` are disjoint, so an issue promoted this run appears
+          # only in `actionable` and must lose the label.
           actionable=$(jq -r '[.actionable[].number] | join(" ")' cve-backlog/backlog.json)
           # </dev/null on every gh call in the read loop below: a command that reads
           # stdin there would swallow the rest of waiting.tsv.
@@ -663,30 +663,40 @@ jobs:
             fi
           done
 
-          # Then everything still waiting that is not already marked.
-          jq -r --arg skip "$actionable" '
-            ($skip | split(" ")) as $done
-            | .waiting[] | select(.number as $n | ($done | index($n | tostring)) | not)
-            | [.number, ([.packages[] | "`\(.name)` ≥ \(.fixed | join(" or "))"] | join(", "))]
+          # Then everything still waiting that is not already marked. The third column
+          # names packages Ubuntu has published no fix for at all, which a refetch can
+          # never clear -- say so rather than promising a PR that will not come.
+          jq -r '.waiting[]
+            | [.number,
+               ([.packages[] | "`\(.name)` ≥ \(.fixed | join(" or "))"] | join(", ")),
+               ([.unfixable[] | "`\(.)`"] | join(", "))]
             | @tsv' cve-backlog/backlog.json > waiting.tsv
-          while IFS=$'\t' read -r number packages; do
+          while IFS=$'\t' read -r number packages unfixable; do
             [ -n "$number" ] || continue
             if labelled "$number"; then
               continue    # already marked; say nothing
             fi
             echo "::notice::#$number waits on the Ubuntu archive — labelling and commenting once"
+            needs=""
+            [ -n "$packages" ] && needs="Needs: $packages"$'\n'
+            nofix=""
+            if [ -n "$unfixable" ]; then
+              nofix="**Ubuntu has published no fix at all for $unfixable.** A refetch will"$'\n'
+              nofix="${nofix}never clear that part, so this one needs a human decision — a scoped"$'\n'
+              nofix="${nofix}\`.trivyignore.yaml\` entry, or another mitigation."$'\n'
+            fi
             gh issue edit "$number" --repo "$REPO" --add-label waiting-upstream </dev/null
             gh issue comment "$number" --repo "$REPO" </dev/null --body "$(cat <<COMMENT
           Every finding on this issue is an Ubuntu package, so no requirements pin can fix
           it — only a refetch from the archive, once Ubuntu publishes.
 
-          Needs: $packages
-
+          $needs
+          $nofix
           Today's scan asked \`apt-cache policy\` inside the image the baseimage builds
-          \`FROM\` and found no candidate that new. The scheduled scan re-checks every day
-          and will open a fix PR (bumping \`ARG REBUILD_EPOCH\`) on the day it is published.
-          Nothing needs doing until then; this issue is excluded from the auto-fix agent's
-          batch meanwhile, so it does not block fixes for other CVEs.
+          \`FROM\`. The scheduled scan re-checks every day and will open a fix PR (bumping
+          \`ARG REBUILD_EPOCH\`) on the day every affected package is published. Until then
+          this issue is excluded from the auto-fix agent's batch, so it does not block
+          fixes for other CVEs.
 
           <!-- posted by container-scan.yml; the waiting-upstream label is the state -->
           COMMENT
@@ -957,12 +967,15 @@ jobs:
                refetch fix this?"**, for findings that are Ubuntu packages. Computed by
                asking `apt-cache policy` inside the image the baseimage builds FROM,
                which is where the real `apt-get upgrade` runs.
+               The two lists are **disjoint**: an issue appears in exactly one.
                  - `actionable` — every Ubuntu package this issue names already has a
                    new enough candidate in the archive. These, and only these, may be
                    fixed by fix shape (d), a `REBUILD_EPOCH` bump. One bump fixes all of
                    them at once, so propose it once however many issues are listed.
-                 - `waiting` — the archive has not published a fix yet. See "Issues that
-                   are not yours to fix" below.
+                 - `waiting` — not yet fixable by a refetch. Its `unfixable` array, when
+                   non-empty, names packages Ubuntu has published no fix for at all, so
+                   no rebuild will ever clear them. See "Issues that are not yours to
+                   fix" below.
                If this file is absent the probe failed: treat every os-package issue as
                `waiting` and propose no epoch bump.
 
@@ -1050,15 +1063,22 @@ jobs:
             ## Issues that are not yours to fix
 
             `.cve-fix-context/backlog.json` lists under `waiting` the open issues whose
-            every finding is an Ubuntu package that the archive has **not** yet published
-            a fix for. Nothing can be proposed for them: a requirements pin cannot fix an
-            os-package, and a rebuild would refetch the same vulnerable version.
+            every finding is an Ubuntu package the archive has **not** yet published a
+            fix for. Nothing can be proposed for them: a requirements pin cannot fix an
+            os-package, and a rebuild would refetch the same vulnerable version. (Issues
+            a rebuild *can* now fix are under `actionable` instead, never in both.)
 
             **They are not part of your batch. Ignore them entirely.** Do not count them
             against the all-or-nothing rule below, and do not SKIP on their account —
             the scan re-probes them every day and will promote them to `actionable` on
             the day Ubuntu publishes. Name them in PROCEED.md under "Not assessed" so a
             human can see they were considered.
+
+            One exception is worth flagging to a human rather than silently ignoring: an
+            entry whose `unfixable` array is non-empty will *never* be promoted, because
+            Ubuntu has published no fix for that package at all. Still leave it out of
+            your batch, but say so explicitly in "Not assessed" — it needs a maintainer's
+            decision, not another day of waiting.
 
             **If ANY open CVE issue requires:**
             - a novel mitigation pattern with no precedent,

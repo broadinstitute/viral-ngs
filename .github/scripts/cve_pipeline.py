@@ -156,9 +156,13 @@ def backlog(issues, report, published=None, out=sys.stdout):
     left out entirely -- the fix agent can still act on it the usual way.
 
     published is {(package, fixed version): candidate} from the apt probe, or None if the
-    probe did not run. A waiting issue becomes `actionable` only when EVERY package it
-    names has a candidate at least as new as a fixed version: a rebuild that clears some
-    of an issue's packages leaves the finding in the scan, so the PR's own CI would fail.
+    probe did not run. An issue is `actionable` only when EVERY package it names has a
+    candidate at least as new as a fixed version, and none of its findings is unfixable:
+    a rebuild that clears only some of an issue's packages leaves the finding in the
+    scan, so the PR's own CI would fail and its `Closes` would shut a live issue.
+
+    The two lists are disjoint. An issue is in exactly one of them, or in neither when
+    the fix agent can still handle it the usual way.
     """
     results = (report or {}).get('Results') or []
     findings = []  # (every ID and alias, upper-cased; is an Ubuntu package; the finding)
@@ -178,7 +182,7 @@ def backlog(issues, report, published=None, out=sys.stdout):
         matched = [(is_os, vuln) for names, is_os, vuln in findings if names & wanted]
         if not matched or not all(is_os for is_os, _ in matched):
             continue
-        packages = {}
+        packages, unfixable = {}, []
         for _, vuln in matched:
             name = vuln.get('PkgName') or ''
             fixed = [v.strip() for v in (vuln.get('FixedVersion') or '').split(',')]
@@ -186,27 +190,42 @@ def backlog(issues, report, published=None, out=sys.stdout):
             if DEB_NAME.fullmatch(name) and fixed:
                 versions = packages.setdefault(name, [])
                 versions.extend(v for v in fixed if v not in versions)
-        if not packages:
-            continue
+            elif name not in unfixable:
+                # No fixed version Ubuntu could publish, or a name/version we refuse to
+                # hand the probe. Either way a refetch cannot clear this finding, so the
+                # issue can never be actionable -- promoting it would open a PR whose own
+                # Trivy gate still fails, and whose `Closes` would shut an issue that is
+                # still live.
+                unfixable.append(name)
         vuln_ids = sorted({vuln['VulnerabilityID'] for _, vuln in matched})
         entry = {'number': issue['number'], 'ids': ids, 'vuln_ids': vuln_ids,
-                 'packages': [{'name': n, 'fixed': f} for n, f in sorted(packages.items())]}
-        waiting.append(entry)
-        if not published:
-            continue
+                 'packages': [{'name': n, 'fixed': f} for n, f in sorted(packages.items())],
+                 'unfixable': sorted(n for n in unfixable if n)}
         candidates = []
-        for name, fixed in sorted(packages.items()):
-            candidate = next((published[(name, f)] for f in fixed if (name, f) in published), None)
-            if candidate is None:
-                break
-            candidates.append({'name': name, 'candidate': candidate})
+        if published and packages and not unfixable:
+            for name, fixed in sorted(packages.items()):
+                candidate = next((published[(name, f)] for f in fixed if (name, f) in published), None)
+                if candidate is None:
+                    candidates = None
+                    break
+                candidates.append({'name': name, 'candidate': candidate})
         else:
+            candidates = None
+        # The two lists are disjoint: the fix agent is told to ignore `waiting` and to act
+        # on `actionable`, so an issue in both would be a contradiction.
+        if candidates:
             actionable.append({'number': issue['number'], 'ids': ids, 'vuln_ids': vuln_ids,
                                'published': candidates})
+        else:
+            waiting.append(entry)
 
-    actionable_numbers = {e['number'] for e in actionable}
-    for entry in waiting:
-        state = 'actionable' if entry['number'] in actionable_numbers else 'waiting on the archive'
+    for entry in sorted(waiting + actionable, key=lambda e: e['number']):
+        if 'published' in entry:
+            state = 'actionable: ' + ', '.join(f'{p["name"]}={p["candidate"]}' for p in entry['published'])
+        elif entry['unfixable']:
+            state = 'waiting, and no fix exists for ' + ', '.join(entry['unfixable'])
+        else:
+            state = 'waiting on the archive'
         print(f'  #{entry["number"]} {",".join(entry["ids"])}: {state}', file=out)
     annotate(out, 'notice', f'{len(waiting)} open cve issue(s) wait on an Ubuntu package; '
                             f'{len(actionable)} now have a published fix')

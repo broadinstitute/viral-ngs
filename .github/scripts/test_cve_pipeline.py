@@ -351,11 +351,33 @@ class BacklogTest(unittest.TestCase):
         self.assertEqual(b['waiting'][0]['packages'],
                          [{'name': 'libok2', 'fixed': ['1:1.1~rc1+dfsg-2ubuntu0.1']}])
 
-    def test_an_issue_whose_every_package_was_dropped_is_not_waiting(self):
-        # Nothing survives to probe, so there is nothing to say about it.
+    def test_an_issue_whose_every_package_was_dropped_still_waits(self):
+        # Nothing survives to probe, but the agent still cannot fix it, so it must stay
+        # out of the batch rather than counting against the all-or-nothing bar.
         scan = os_scan(os_finding('CVE-2026-4449', 'evil;touch x', '1.0', '1.1'))
         b, _ = self.backlog([cve_issue(1192, '[CVE-2026-4449] evil: bug')], scan)
-        self.assertEqual(b['waiting'], [])
+        self.assertEqual(self.numbers(b['waiting']), [1192])
+        self.assertEqual((b['waiting'][0]['packages'], b['waiting'][0]['unfixable']),
+                         ([], ['evil;touch x']))
+
+    def test_a_finding_with_no_fixed_version_blocks_promotion(self):
+        # Trivy's scheduled report includes unfixed findings. A refetch cannot clear one,
+        # so an issue carrying it must never become actionable -- a PR closing it would
+        # shut a live issue, and its own Trivy gate would still fail.
+        scan = os_scan(os_finding('CVE-2026-4451', 'libfoo1', '1.0', '1.0-1ubuntu0.1'),
+                       os_finding('CVE-2026-4451', 'libbar1', '2.0', ''))
+        issues = [cve_issue(1196, '[CVE-2026-4451] libfoo1: bug')]
+        published = {('libfoo1', '1.0-1ubuntu0.1'): '1.0-1ubuntu0.1'}
+        b, _ = self.backlog(issues, scan, published=published)
+        self.assertEqual((b['actionable'], b['actionable_ids']), ([], []))
+        self.assertEqual(self.numbers(b['waiting']), [1196])
+        self.assertEqual(b['waiting'][0]['unfixable'], ['libbar1'])
+
+    def test_waiting_and_actionable_are_disjoint(self):
+        # The prompt tells the agent to ignore `waiting` and to act on `actionable`;
+        # an issue in both would be a contradiction.
+        b, _ = self.backlog([APT_ISSUE], APT_REPORT, published=APT_FIX)
+        self.assertEqual((self.numbers(b['waiting']), self.numbers(b['actionable'])), ([], [1144]))
 
     # --- what the apt probe makes actionable ---
 
@@ -396,9 +418,12 @@ class BacklogTest(unittest.TestCase):
 
     def test_the_decisions_are_reported(self):
         _, out = self.backlog([APT_ISSUE], APT_REPORT, published=APT_FIX)
-        self.assertIn('#1144 CVE-2026-109518: actionable', out)
+        self.assertIn('#1144 CVE-2026-109518: actionable: apt=3.2.1ubuntu0.1', out)
         _, out = self.backlog([APT_ISSUE], APT_REPORT)
         self.assertIn('#1144 CVE-2026-109518: waiting on the archive', out)
+        _, out = self.backlog([cve_issue(1197, '[CVE-2026-4452] libbar1: bug')],
+                              os_scan(os_finding('CVE-2026-4452', 'libbar1', '2.0', '')))
+        self.assertIn('#1197 CVE-2026-4452: waiting, and no fix exists for libbar1', out)
 
 
 class ParsePublishedTest(unittest.TestCase):
@@ -457,6 +482,7 @@ class CliTest(unittest.TestCase):
         first = json.loads(self.read('backlog.json'))
         self.assertEqual(([e['number'] for e in first['waiting']], first['actionable_ids']),
                          ([1144], []))
+        waiting_before = first['waiting']
 
         # Then the probe's answer comes back and the issue becomes actionable.
         published = 'apt 3.2.1ubuntu0.1 3.2.1ubuntu0.1\nlibapt-pkg7.0 3.2.1ubuntu0.1 3.2.1ubuntu0.2\n'
@@ -464,7 +490,9 @@ class CliTest(unittest.TestCase):
                                                '--out', self.path('backlog.json')]), 0)
         second = json.loads(self.read('backlog.json'))
         self.assertEqual(second['actionable_ids'], ['CVE-2026-109518'])
-        self.assertEqual(second['waiting'], first['waiting'])
+        # Promoted out of `waiting`, not listed in both.
+        self.assertEqual(second['waiting'], [])
+        self.assertEqual([e['number'] for e in waiting_before], [1144])
 
     def test_new_ids(self):
         rc = self.run_main([
