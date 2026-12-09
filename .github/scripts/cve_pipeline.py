@@ -9,6 +9,12 @@ so the matching rules are unit-tested instead of living in inline bash.
             or one of its CVE/GHSA aliases in VendorIDs. Trivy reports a GitHub advisory
             under its CVE once one is assigned and moves the GHSA ID to VendorIDs, so
             without the alias check a GHSA-titled issue would be filed again under the CVE.
+  backlog   What today's scan says about the `cve` issues already open. An issue whose
+            every matching finding is an Ubuntu package is `waiting`: only a refetch from
+            the archive can fix it, so the fix agent has nothing to propose until Ubuntu
+            publishes. Given --published (the apt probe's answer), an issue whose every
+            affected package now has a new enough candidate becomes `actionable`, and the
+            fix agent is asked for a REBUILD_EPOCH bump.
   names     Exit 0 if --text names --id as a whole ID, 1 if not: the file-issues job's
             check that an issue title will be recognized by new-ids.
   pr-title  Title for the auto-fix PR. Uses the agent's TITLE.txt when it is one line of
@@ -20,13 +26,16 @@ IDs match as whole IDs only: CVE-2026-1123 is not named by a title about CVE-202
 Usage:
     cve_pipeline.py new-ids --trivy-json trivy-results.json \\
         --issues-json all-issues.json --out new-ids.txt
+    cve_pipeline.py backlog --trivy-json trivy-results.json \\
+        --issues-json open-cve-issues.json --waiting-pkgs-out waiting-pkgs.txt \\
+        --out backlog.json
     cve_pipeline.py names --id CVE-2026-1123 --text "$title"
     cve_pipeline.py pr-title --title-file .claude-fix-pr/TITLE.txt \\
         --pr-body .claude-fix-pr/PROCEED.md \\
         --issues-json .cve-fix-context/open-issues.json --out pr-title.txt
 
-new-ids and pr-title write their result to --out and report decisions on stdout, as
-workflow annotations when run under GitHub Actions.
+Every subcommand but `names` writes its result to --out and reports decisions on stdout,
+as workflow annotations when run under GitHub Actions.
 """
 
 import argparse
@@ -48,6 +57,14 @@ MAX_TITLE_LENGTH = 200  # GitHub allows 256
 # backticks, brackets or other markdown: PR titles are rendered in release notes.
 TITLE_CHARS = frozenset(string.ascii_letters + string.digits + " .,:;()<>=+/_'~-")
 GENERIC_TITLE = 'Auto-fix: address open CVE issues'
+
+# Only issues this workflow filed are managed: a maintainer's own `cve` issue is left alone,
+# and so is a test issue filed by workflow_dispatch.
+BOT_LOGINS = frozenset({'github-actions', 'app/github-actions', 'github-actions[bot]'})
+# Debian package names and versions (Debian Policy 5.6.1 and 5.6.12). Anything else is
+# dropped before it reaches the apt probe, which interpolates these into a shell loop.
+DEB_NAME = re.compile(r'[a-z0-9][a-z0-9+.-]+')
+DEB_VERSION = re.compile(r'[0-9][A-Za-z0-9.+~:-]*')
 
 
 def annotate(out, level, message):
@@ -104,6 +121,98 @@ def new_advisories(report, issues, out=sys.stdout):
             new.append(vuln_id)
     annotate(out, 'notice', f'Found {len(new)} new fixable CVE(s)')
     return new
+
+
+def _login(author):
+    return author.get('login') if isinstance(author, dict) else author
+
+
+def _filed_by_this_workflow(issue):
+    labels = {label.get('name') if isinstance(label, dict) else label for label in issue.get('labels') or []}
+    return _login(issue.get('author')) in BOT_LOGINS and 'test' not in labels
+
+
+def parse_published(text, out=sys.stdout):
+    """The apt probe's "<package> <fixed> <candidate>" lines as {(package, fixed): candidate}."""
+    published = {}
+    for line in (text or '').splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        if len(fields) != 3:
+            annotate(out, 'warning', f'Ignoring a malformed apt probe line: {line!r}')
+            continue
+        name, fixed, candidate = fields
+        published[(name, fixed)] = candidate
+    return published
+
+
+def backlog(issues, report, published=None, out=sys.stdout):
+    """Sort the open `cve` issues this workflow filed by what report says about them.
+
+    An issue is `waiting` when every finding matching its advisory IDs is an Ubuntu
+    package: a requirements pin cannot fix one, so nothing can be proposed until Ubuntu
+    publishes the fix and a refetch picks it up. An issue with any conda/pip finding is
+    left out entirely -- the fix agent can still act on it the usual way.
+
+    published is {(package, fixed version): candidate} from the apt probe, or None if the
+    probe did not run. A waiting issue becomes `actionable` only when EVERY package it
+    names has a candidate at least as new as a fixed version: a rebuild that clears some
+    of an issue's packages leaves the finding in the scan, so the PR's own CI would fail.
+    """
+    results = (report or {}).get('Results') or []
+    findings = []  # (every ID and alias, upper-cased; is an Ubuntu package; the finding)
+    for result in results:
+        is_os = result.get('Class') == 'os-pkgs'
+        for vuln in result.get('Vulnerabilities') or []:
+            names = {a.upper() for a in [vuln.get('VulnerabilityID') or '', *(vuln.get('VendorIDs') or [])]
+                     if ADVISORY_ID.fullmatch(a)}
+            findings.append((names, is_os, vuln))
+
+    waiting, actionable = [], []
+    for issue in sorted(issues, key=lambda i: i['number']):
+        ids = list(dict.fromkeys(ADVISORY_ID.findall(issue.get('title') or '')))
+        if not ids or not _filed_by_this_workflow(issue):
+            continue
+        wanted = {i.upper() for i in ids}
+        matched = [(is_os, vuln) for names, is_os, vuln in findings if names & wanted]
+        if not matched or not all(is_os for is_os, _ in matched):
+            continue
+        packages = {}
+        for _, vuln in matched:
+            name = vuln.get('PkgName') or ''
+            fixed = [v.strip() for v in (vuln.get('FixedVersion') or '').split(',')]
+            fixed = [v for v in fixed if DEB_VERSION.fullmatch(v)]
+            if DEB_NAME.fullmatch(name) and fixed:
+                versions = packages.setdefault(name, [])
+                versions.extend(v for v in fixed if v not in versions)
+        if not packages:
+            continue
+        vuln_ids = sorted({vuln['VulnerabilityID'] for _, vuln in matched})
+        entry = {'number': issue['number'], 'ids': ids, 'vuln_ids': vuln_ids,
+                 'packages': [{'name': n, 'fixed': f} for n, f in sorted(packages.items())]}
+        waiting.append(entry)
+        if not published:
+            continue
+        candidates = []
+        for name, fixed in sorted(packages.items()):
+            candidate = next((published[(name, f)] for f in fixed if (name, f) in published), None)
+            if candidate is None:
+                break
+            candidates.append({'name': name, 'candidate': candidate})
+        else:
+            actionable.append({'number': issue['number'], 'ids': ids, 'vuln_ids': vuln_ids,
+                               'published': candidates})
+
+    actionable_numbers = {e['number'] for e in actionable}
+    for entry in waiting:
+        state = 'actionable' if entry['number'] in actionable_numbers else 'waiting on the archive'
+        print(f'  #{entry["number"]} {",".join(entry["ids"])}: {state}', file=out)
+    annotate(out, 'notice', f'{len(waiting)} open cve issue(s) wait on an Ubuntu package; '
+                            f'{len(actionable)} now have a published fix')
+    return {'waiting': waiting, 'actionable': actionable,
+            'waiting_ids': sorted({v for e in waiting for v in e['vuln_ids']}),
+            'actionable_ids': sorted({v for e in actionable for v in e['vuln_ids']})}
 
 
 def issue_package(title):
@@ -200,6 +309,13 @@ def main(argv=None):
     p.add_argument('--trivy-json', required=True)
     p.add_argument('--issues-json', required=True, help='every issue, open and closed: [{number, title}]')
     p.add_argument('--out', required=True, help='written with the new IDs, space-separated')
+    p = commands.add_parser('backlog', help='what this scan says about the open cve issues')
+    p.add_argument('--trivy-json', required=True)
+    p.add_argument('--issues-json', required=True,
+                   help='open cve issues: [{number, title, author, labels}]')
+    p.add_argument('--published', help="the apt probe's '<package> <fixed> <candidate>' lines")
+    p.add_argument('--waiting-pkgs-out', help="written with the '<package> <fixed>' lines to probe")
+    p.add_argument('--out', required=True, help='written with the backlog as JSON')
     p = commands.add_parser('names', help='exit 0 if --text names --id as a whole ID')
     p.add_argument('--id', required=True, dest='advisory_id')
     p.add_argument('--text', required=True)
@@ -214,6 +330,25 @@ def main(argv=None):
         return 0 if mentions(args.text, args.advisory_id) else 1
     with open(args.issues_json) as f:
         issues = json.load(f)
+    if args.command == 'backlog':
+        with open(args.trivy_json) as f:
+            report = json.load(f)
+        published = None
+        if args.published:
+            with open(args.published) as f:
+                published = parse_published(f.read(), sys.stdout)
+        decided = backlog(issues, report, published, sys.stdout)
+        # One line per fixed version: a package with two fixed versions is worth probing
+        # for either, and the probe reports back whichever the archive offers.
+        if args.waiting_pkgs_out:
+            lines = dict.fromkeys(f'{pkg["name"]} {v}' for entry in decided['waiting']
+                                  for pkg in entry['packages'] for v in pkg['fixed'])
+            with open(args.waiting_pkgs_out, 'w') as f:
+                f.write(''.join(line + '\n' for line in lines))
+        with open(args.out, 'w') as f:
+            json.dump(decided, f, indent=2)
+            f.write('\n')
+        return 0
     if args.command == 'new-ids':
         with open(args.trivy_json) as f:
             result = ' '.join(new_advisories(json.load(f), issues, sys.stdout))

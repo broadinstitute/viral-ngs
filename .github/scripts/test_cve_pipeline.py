@@ -238,6 +238,193 @@ class PrTitleTest(unittest.TestCase):
                 self.assertEqual(title, 'Auto-fix: CVE-2026-1001')
 
 
+def os_finding(vuln_id, pkg, installed, fixed, severity='HIGH'):
+    return {'VulnerabilityID': vuln_id, 'PkgName': pkg, 'InstalledVersion': installed,
+            'FixedVersion': fixed, 'Severity': severity}
+
+
+def os_scan(*vulns):
+    return {'Results': [{'Target': 'x (ubuntu 26.04)', 'Class': 'os-pkgs', 'Type': 'ubuntu',
+                         'Vulnerabilities': list(vulns)}]}
+
+
+BOT = {'login': 'app/github-actions', 'is_bot': True}
+
+
+def cve_issue(number, title, author=BOT, labels=('security', 'cve')):
+    """A `cve` issue as `gh issue list --json number,title,author,labels` gives it."""
+    return {'number': number, 'title': title, 'author': author,
+            'labels': [{'name': n} for n in labels]}
+
+
+# One scheduled scan of main-mega-amd64: two Ubuntu findings of one advisory, a MEDIUM
+# Ubuntu finding nothing tracks, and a conda finding a requirements pin could fix.
+APT_REPORT = {'Results': [
+    {'Target': 'viral-ngs:main-mega-amd64 (ubuntu 26.04)', 'Class': 'os-pkgs', 'Type': 'ubuntu',
+     'Vulnerabilities': [
+         os_finding('CVE-2026-109518', 'apt', '3.2.0', '3.2.1ubuntu0.1'),
+         os_finding('CVE-2026-109518', 'libapt-pkg7.0', '3.2.0', '3.2.1ubuntu0.1'),
+         os_finding('CVE-2026-5555', 'libpcre2-8-0', '10.46-1build1', '10.46-1ubuntu0.1', severity='MEDIUM'),
+     ]},
+    {'Target': 'opt/conda/conda-meta/pillow.json', 'Class': 'lang-pkgs', 'Type': 'conda-pkg',
+     'Vulnerabilities': [os_finding('CVE-2026-7777', 'pillow', '12.3.0', '13.0.0', severity='CRITICAL')]},
+]}
+APT_ISSUE = cve_issue(1144, '[CVE-2026-109518] apt: unverified package installed as root via hard-link reuse')
+PILLOW_ISSUE = cve_issue(1151, '[CVE-2026-7777] pillow: out-of-bounds read')
+BROTLI_ISSUE = cve_issue(1142, '[CVE-2026-111497] libbrotli1: Out-of-bounds write in Brotli decoder')
+# The apt probe's answer: {(package, fixed version): the archive's candidate}.
+APT_FIX = {('apt', '3.2.1ubuntu0.1'): '3.2.1ubuntu0.1', ('libapt-pkg7.0', '3.2.1ubuntu0.1'): '3.2.1ubuntu0.1'}
+
+
+class BacklogTest(unittest.TestCase):
+    """What the scan says about the open `cve` issues this workflow filed: waiting on the
+    Ubuntu archive (so the fix agent has nothing to propose), and -- once the apt probe
+    finds every affected package published -- actionable by a REBUILD_EPOCH bump."""
+
+    def backlog(self, issues, scan, published=None):
+        out = io.StringIO()
+        return cp.backlog(issues, scan, published, out), out.getvalue()
+
+    def numbers(self, entries):
+        return [e['number'] for e in entries]
+
+    def test_an_issue_whose_findings_are_all_ubuntu_packages_is_waiting(self):
+        b, _ = self.backlog([BROTLI_ISSUE, APT_ISSUE, PILLOW_ISSUE], APT_REPORT)
+        self.assertEqual(self.numbers(b['waiting']), [1144])
+        self.assertEqual(b['waiting'][0]['vuln_ids'], ['CVE-2026-109518'])
+        self.assertEqual(b['waiting'][0]['packages'],
+                         [{'name': 'apt', 'fixed': ['3.2.1ubuntu0.1']},
+                          {'name': 'libapt-pkg7.0', 'fixed': ['3.2.1ubuntu0.1']}])
+        self.assertEqual(b['waiting_ids'], ['CVE-2026-109518'])
+
+    def test_an_issue_with_a_conda_finding_is_left_alone(self):
+        # A requirements pin can fix it, so the fix agent keeps it in its batch.
+        b, _ = self.backlog([PILLOW_ISSUE], APT_REPORT)
+        self.assertEqual(b['waiting'], [])
+
+    def test_an_issue_with_both_ubuntu_and_conda_findings_is_not_waiting(self):
+        scan = {'Results': [
+            {'Target': 'x (ubuntu 26.04)', 'Class': 'os-pkgs', 'Type': 'ubuntu',
+             'Vulnerabilities': [os_finding('CVE-2026-4444', 'libssl3t64', '3.5.0-1', '3.5.0-1ubuntu0.1')]},
+            {'Target': 'conda', 'Class': 'lang-pkgs', 'Type': 'conda-pkg',
+             'Vulnerabilities': [os_finding('CVE-2026-4444', 'openssl', '3.5.0', '3.5.1')]},
+        ]}
+        b, _ = self.backlog([cve_issue(1160, '[CVE-2026-4444] openssl: bug')], scan)
+        self.assertEqual(b['waiting'], [])
+
+    def test_an_issue_the_scan_no_longer_reports_is_left_alone(self):
+        # Closing it is the merged fix PR's job, not this scan's.
+        b, _ = self.backlog([BROTLI_ISSUE], APT_REPORT)
+        self.assertEqual((b['waiting'], b['actionable']), ([], []))
+
+    def test_an_issue_titled_with_an_alias_is_still_matched(self):
+        # Filed under the GHSA; Trivy now reports the CVE, with the GHSA in VendorIDs.
+        scan = os_scan(dict(os_finding('CVE-2026-2002', 'libfoo1', '1.0', '1.0-1ubuntu0.1'),
+                            VendorIDs=['GHSA-6q48-6c7w-9gw2']))
+        ghsa_issue = cve_issue(1136, ISSUES_1137[4]['title'])
+        b, _ = self.backlog([ghsa_issue], scan)
+        self.assertEqual(self.numbers(b['waiting']), [1136])
+
+    def test_only_issues_this_workflow_filed_are_managed(self):
+        human = cve_issue(1180, '[CVE-2026-109518] apt: filed by hand', author={'login': 'dpark01'})
+        test = cve_issue(1181, '[CVE-2026-109518] apt: test issue', labels=('security', 'cve', 'test'))
+        b, _ = self.backlog([human, test], APT_REPORT)
+        self.assertEqual(b['waiting'], [])
+
+    def test_an_issue_with_no_advisory_id_in_its_title_is_left_alone(self):
+        b, _ = self.backlog([cve_issue(1182, 'Container scan follow-up')], APT_REPORT)
+        self.assertEqual(b['waiting'], [])
+
+    def test_every_fixed_version_is_listed(self):
+        scan = os_scan(os_finding('CVE-2026-4445', 'libfoo1', '1.0-1', '1.0-1ubuntu0.1, 1.1-1'))
+        b, _ = self.backlog([cve_issue(1190, '[CVE-2026-4445] libfoo1: bug')], scan)
+        self.assertEqual(b['waiting'][0]['packages'],
+                         [{'name': 'libfoo1', 'fixed': ['1.0-1ubuntu0.1', '1.1-1']}])
+
+    def test_names_and_versions_that_are_not_debian_shaped_are_dropped(self):
+        # They are interpolated into the apt probe's shell loop.
+        scan = os_scan(os_finding('CVE-2026-4446', 'evil;touch x', '1.0', '1.1'),
+                       os_finding('CVE-2026-4446', 'libok1', '1.0', '$(touch x)'),
+                       os_finding('CVE-2026-4446', 'libok3', '1.0', '1.1;touch x'),
+                       os_finding('CVE-2026-4446', 'libok2', '1.0', '1:1.1~rc1+dfsg-2ubuntu0.1'))
+        b, _ = self.backlog([cve_issue(1191, '[CVE-2026-4446] libok: bug')], scan)
+        self.assertEqual(b['waiting'][0]['packages'],
+                         [{'name': 'libok2', 'fixed': ['1:1.1~rc1+dfsg-2ubuntu0.1']}])
+
+    def test_an_issue_whose_every_package_was_dropped_is_not_waiting(self):
+        # Nothing survives to probe, so there is nothing to say about it.
+        scan = os_scan(os_finding('CVE-2026-4449', 'evil;touch x', '1.0', '1.1'))
+        b, _ = self.backlog([cve_issue(1192, '[CVE-2026-4449] evil: bug')], scan)
+        self.assertEqual(b['waiting'], [])
+
+    # --- what the apt probe makes actionable ---
+
+    def test_without_the_apt_probe_nothing_is_actionable(self):
+        b, _ = self.backlog([APT_ISSUE], APT_REPORT)
+        self.assertEqual((b['actionable'], b['actionable_ids']), ([], []))
+
+    def test_an_issue_whose_every_package_is_published_is_actionable(self):
+        b, _ = self.backlog([APT_ISSUE, PILLOW_ISSUE], APT_REPORT, published=APT_FIX)
+        self.assertEqual(self.numbers(b['actionable']), [1144])
+        self.assertEqual(b['actionable'][0]['published'],
+                         [{'name': 'apt', 'candidate': '3.2.1ubuntu0.1'},
+                          {'name': 'libapt-pkg7.0', 'candidate': '3.2.1ubuntu0.1'}])
+        self.assertEqual(b['actionable_ids'], ['CVE-2026-109518'])
+
+    def test_an_issue_with_only_some_packages_published_is_not_actionable(self):
+        # A rebuild would leave the finding in the scan, so the PR's own CI would fail.
+        half = {('apt', '3.2.1ubuntu0.1'): '3.2.1ubuntu0.1'}
+        b, _ = self.backlog([APT_ISSUE], APT_REPORT, published=half)
+        self.assertEqual(self.numbers(b['waiting']), [1144])
+        self.assertEqual((b['actionable'], b['actionable_ids']), ([], []))
+
+    def test_a_newer_candidate_than_the_fixed_version_is_actionable(self):
+        b, _ = self.backlog([cve_issue(1193, '[CVE-2026-4450] libfoo1: bug')],
+                            os_scan(os_finding('CVE-2026-4450', 'libfoo1', '1.0', '1.0-1ubuntu0.1')),
+                            published={('libfoo1', '1.0-1ubuntu0.1'): '1.0-1ubuntu0.3'})
+        self.assertEqual(b['actionable'][0]['published'],
+                         [{'name': 'libfoo1', 'candidate': '1.0-1ubuntu0.3'}])
+
+    def test_a_published_version_counts_only_for_the_issues_it_fixes(self):
+        # Two advisories in one package: Ubuntu published the first one's fix, not the second's.
+        scan = os_scan(os_finding('CVE-2026-4447', 'libssl3t64', '3.5.0-1', '3.5.0-1ubuntu0.1'),
+                       os_finding('CVE-2026-4448', 'libssl3t64', '3.5.0-1', '3.5.0-1ubuntu0.2'))
+        issues = [cve_issue(1194, '[CVE-2026-4447] libssl3t64: first'),
+                  cve_issue(1195, '[CVE-2026-4448] libssl3t64: second')]
+        b, _ = self.backlog(issues, scan, published={('libssl3t64', '3.5.0-1ubuntu0.1'): '3.5.0-1ubuntu0.1'})
+        self.assertEqual(self.numbers(b['actionable']), [1194])
+
+    def test_the_decisions_are_reported(self):
+        _, out = self.backlog([APT_ISSUE], APT_REPORT, published=APT_FIX)
+        self.assertIn('#1144 CVE-2026-109518: actionable', out)
+        _, out = self.backlog([APT_ISSUE], APT_REPORT)
+        self.assertIn('#1144 CVE-2026-109518: waiting on the archive', out)
+
+
+class ParsePublishedTest(unittest.TestCase):
+    """The apt probe's stdout, which is shell output and may be truncated or empty."""
+
+    def parse(self, text):
+        out = io.StringIO()
+        return cp.parse_published(text, out), out.getvalue()
+
+    def test_each_line_is_a_package_a_fixed_version_and_a_candidate(self):
+        parsed, _ = self.parse('apt 3.2.1ubuntu0.1 3.2.1ubuntu0.2\nlibapt-pkg7.0 1.0 1.1\n')
+        self.assertEqual(parsed, {('apt', '3.2.1ubuntu0.1'): '3.2.1ubuntu0.2',
+                                  ('libapt-pkg7.0', '1.0'): '1.1'})
+
+    def test_nothing_published_is_not_an_error(self):
+        for text in ('', '\n', None):
+            with self.subTest(text=text):
+                self.assertEqual(self.parse(text)[0], {})
+
+    def test_a_malformed_line_is_dropped_with_a_warning(self):
+        with mock.patch.dict(os.environ, {'GITHUB_ACTIONS': 'true'}):
+            parsed, out = self.parse('apt 3.2.1ubuntu0.1\napt 1.0 1.1 extra\nlibok1 1.0 1.1\n')
+        self.assertEqual(parsed, {('libok1', '1.0'): '1.1'})
+        self.assertEqual(out.count('::warning::Ignoring a malformed apt probe line'), 2)
+
+
 class CliTest(unittest.TestCase):
 
     def setUp(self):
@@ -258,6 +445,26 @@ class CliTest(unittest.TestCase):
     def run_main(self, argv):
         with mock.patch('sys.stdout', io.StringIO()):
             return cp.main(argv)
+
+    def test_backlog_lists_the_packages_to_probe_then_the_actionable_issues(self):
+        args = ['backlog', '--trivy-json', self.path('trivy.json', APT_REPORT),
+                '--issues-json', self.path('issues.json', [APT_ISSUE, PILLOW_ISSUE])]
+        self.assertEqual(self.run_main(args + ['--waiting-pkgs-out', self.path('pkgs.txt'),
+                                               '--out', self.path('backlog.json')]), 0)
+        # One line per package and fixed version, for the apt probe's read loop.
+        self.assertEqual(self.read('pkgs.txt'),
+                         'apt 3.2.1ubuntu0.1\nlibapt-pkg7.0 3.2.1ubuntu0.1\n')
+        first = json.loads(self.read('backlog.json'))
+        self.assertEqual(([e['number'] for e in first['waiting']], first['actionable_ids']),
+                         ([1144], []))
+
+        # Then the probe's answer comes back and the issue becomes actionable.
+        published = 'apt 3.2.1ubuntu0.1 3.2.1ubuntu0.1\nlibapt-pkg7.0 3.2.1ubuntu0.1 3.2.1ubuntu0.2\n'
+        self.assertEqual(self.run_main(args + ['--published', self.path('published.txt', published),
+                                               '--out', self.path('backlog.json')]), 0)
+        second = json.loads(self.read('backlog.json'))
+        self.assertEqual(second['actionable_ids'], ['CVE-2026-109518'])
+        self.assertEqual(second['waiting'], first['waiting'])
 
     def test_new_ids(self):
         rc = self.run_main([
