@@ -36,7 +36,8 @@ Usage:
         --issues-json open-cve-issues.json --waiting-pkgs-out waiting-pkgs.txt \\
         --out backlog.json
     cve_pipeline.py supersedes --new-pr 1234 --new-body PROCEED.md \\
-        --open-prs-json open-fix-prs.json --out superseded.txt
+        --open-prs-json open-fix-prs.json --open-issues-json open-issues.json \\
+        --out superseded.txt
     cve_pipeline.py names --id CVE-2026-1123 --text "$title"
     cve_pipeline.py pr-title --title-file .claude-fix-pr/TITLE.txt \\
         --pr-body .claude-fix-pr/PROCEED.md \\
@@ -158,16 +159,21 @@ def parse_published(text, out=sys.stdout):
 def backlog(issues, report, published=None, out=sys.stdout):
     """Sort the open `cve` issues this workflow filed by what report says about them.
 
-    An issue is `waiting` when every finding matching its advisory IDs is an Ubuntu
-    package: a requirements pin cannot fix one, so nothing can be proposed until Ubuntu
-    publishes the fix and a refetch picks it up. An issue with any conda/pip finding is
-    left out entirely -- the fix agent can still act on it the usual way.
+    An issue is classified on its Ubuntu (`os-pkgs`) findings: a requirements pin cannot
+    fix one, so nothing can be proposed until Ubuntu publishes the fix and a refetch picks
+    it up. An issue with no Ubuntu finding at all is left out entirely -- the fix agent can
+    still act on it the usual way. An issue with *both* is classified on its Ubuntu half,
+    and its conda/pip packages are recorded under `nonos`.
 
     published is {(package, fixed version): candidate} from the apt probe, or None if the
     probe did not run. An issue is `actionable` only when EVERY package it names has a
     candidate at least as new as every fixed version it carries: a rebuild that clears
     only some of an issue's packages leaves a fixable finding in the scan, so the PR's own
     CI would fail and its `Closes` would shut a live issue.
+
+    Neither `nonos` nor `unfixed` blocks promotion; both are *remainders*, things a
+    rebuild provably cannot clear. They do clear `closes`, which tells the fix agent
+    whether a merged PR may close the issue outright -- a remainder means it may not.
 
     A finding Trivy reports with no FixedVersion at all is recorded under `unfixed` and
     does NOT block promotion. docker.yml's gating scan sets `ignore-unfixed: true`, so
@@ -195,10 +201,23 @@ def backlog(issues, report, published=None, out=sys.stdout):
             continue
         wanted = {i.upper() for i in ids}
         matched = [(is_os, vuln) for names, is_os, vuln in findings if names & wanted]
-        if not matched or not all(is_os for is_os, _ in matched):
+        if not matched:
+            continue
+        # Partition, rather than discard. One advisory can hit the same library twice: the
+        # Ubuntu system copy in an `os-pkgs` result, and a conda copy in a library one. A
+        # rebuild refetches only the Ubuntu archive, so the conda copy is a remainder it
+        # cannot clear -- but dropping the whole issue over it (which this used to do) left
+        # the Ubuntu half unfixable for good, even once Ubuntu published a fix for it.
+        os_matched = [vuln for is_os, vuln in matched if is_os]
+        nonos = []
+        for vuln in (v for is_os, v in matched if not is_os):
+            name = vuln.get('PkgName') or ''
+            if name and name not in nonos:
+                nonos.append(name)
+        if not os_matched:
             continue
         packages, unfixed, unparseable = {}, [], []
-        for _, vuln in matched:
+        for vuln in os_matched:
             name = vuln.get('PkgName') or ''
             raw = (vuln.get('FixedVersion') or '').strip()
             fixed = [v.strip() for v in raw.split(',')]
@@ -221,11 +240,12 @@ def backlog(issues, report, published=None, out=sys.stdout):
                 unparseable.append(name)
         # Validated, not raw: these reach $GITHUB_OUTPUT, and a finding matched only
         # through VendorIDs need not carry a well-formed VulnerabilityID of its own.
-        vuln_ids = sorted({vid for _, vuln in matched
+        vuln_ids = sorted({vid for vuln in os_matched
                            if ADVISORY_ID.fullmatch(vid := (vuln.get('VulnerabilityID') or ''))})
         entry = {'number': issue['number'], 'ids': ids, 'vuln_ids': vuln_ids,
                  'packages': [{'name': n, 'fixed': f} for n, f in sorted(packages.items())],
                  'unfixed': sorted(n for n in unfixed if n),
+                 'nonos': sorted(nonos),
                  'unparseable': sorted(n for n in unparseable if n)}
         candidates = []
         if published and packages and not unparseable:
@@ -246,13 +266,22 @@ def backlog(issues, report, published=None, out=sys.stdout):
         if candidates:
             actionable.append({'number': issue['number'], 'ids': ids, 'vuln_ids': vuln_ids,
                                'published': candidates,
-                               'unfixed': sorted(n for n in unfixed if n)})
+                               'unfixed': sorted(n for n in unfixed if n),
+                               'nonos': sorted(nonos),
+                               # Whether a merged PR may close this issue outright. A
+                               # remainder a rebuild cannot clear means it may not: the
+                               # issue has to stay open so a later scan reclassifies it.
+                               # `new-ids` dedups against closed issues too, so closing
+                               # early would bury the remainder for good.
+                               'closes': not unfixed and not nonos})
         else:
             waiting.append(entry)
 
     for entry in sorted(waiting + actionable, key=lambda e: e['number']):
         if 'published' in entry:
             state = 'actionable: ' + ', '.join(f'{p["name"]}={p["candidate"]}' for p in entry['published'])
+            if not entry['closes']:
+                state += ', but stays open'
         elif entry['unparseable']:
             state = 'waiting; cannot check ' + ', '.join(entry['unparseable'])
         elif not entry['packages']:
@@ -261,6 +290,8 @@ def backlog(issues, report, published=None, out=sys.stdout):
             state = 'waiting on the archive'
         if entry['unfixed'] and entry.get('packages'):
             state += ' (no fix published for ' + ', '.join(entry['unfixed']) + ')'
+        if entry['nonos']:
+            state += ' (not an Ubuntu package: ' + ', '.join(entry['nonos']) + ')'
         print(f'  #{entry["number"]} {",".join(entry["ids"])}: {state}', file=out)
     annotate(out, 'notice', f'{len(waiting)} open cve issue(s) wait on an Ubuntu package; '
                             f'{len(actionable)} now have a published fix')
@@ -269,7 +300,7 @@ def backlog(issues, report, published=None, out=sys.stdout):
             'actionable_ids': sorted({v for e in actionable for v in e['vuln_ids']})}
 
 
-def superseded_prs(new_number, new_body, open_prs, out=sys.stdout):
+def superseded_prs(new_number, new_body, open_prs, out=sys.stdout, open_issues=None):
     """Which open auto-fix PRs the new PR provably replaces.
 
     An auto-fix PR is replaced only when every issue it closes is also closed by the new
@@ -284,6 +315,11 @@ def superseded_prs(new_number, new_body, open_prs, out=sys.stdout):
         obsolete. The older proposal never supersedes the newer.
       - `cve-fix/` branch prefix, so a PR a maintainer wrote and labelled `cve-fix` by
         hand is never touched. Only branches this workflow created qualify.
+
+    open_issues, when given, is the set of still-open cve issue numbers. An issue a
+    maintainer has already closed is not outstanding work, so it is not evidence that the
+    older PR covers ground the new one misses -- without this, one hand-closed issue pins
+    an obsolete PR open for good.
     """
     new_closes = {int(n) for n in CLOSING_REF.findall(new_body or '')}
     replaced = []
@@ -296,6 +332,16 @@ def superseded_prs(new_number, new_body, open_prs, out=sys.stdout):
                                     f'this workflow; leaving it alone')
             continue
         closes = {int(n) for n in CLOSING_REF.findall(pr.get('body') or '')}
+        if open_issues is not None:
+            stale = closes - set(open_issues)
+            if stale:
+                closes -= stale
+                if not closes:
+                    print(f'  #{number} closes only issues that are already closed '
+                          f'({sorted(stale)}); leaving it alone', file=out)
+                    continue
+                print(f'  #{number} also closes {sorted(stale)}, already closed; '
+                      f'not counted against #{new_number}', file=out)
         if closes and closes <= new_closes:
             replaced.append(number)
             print(f'  #{number} closes {sorted(closes)}: superseded by #{new_number}', file=out)
@@ -412,6 +458,9 @@ def main(argv=None):
     p.add_argument('--new-body', required=True, help="its body, to read `Closes #N` from")
     p.add_argument('--open-prs-json', required=True,
                    help='open cve-fix PRs: [{number, body, headRefName}]')
+    p.add_argument('--open-issues-json', required=True,
+                   help='open cve issues: [{number, ...}]; already-closed ones are not '
+                        'counted as work an older PR still carries')
     p.add_argument('--out', required=True, help='written with the PR numbers, one per line')
     p = commands.add_parser('names', help='exit 0 if --text names --id as a whole ID')
     p.add_argument('--id', required=True, dest='advisory_id')
@@ -430,7 +479,10 @@ def main(argv=None):
             new_body = f.read()
         with open(args.open_prs_json) as f:
             open_prs = json.load(f)
-        replaced = superseded_prs(args.new_pr, new_body, open_prs, sys.stdout)
+        with open(args.open_issues_json) as f:
+            open_issues = {i['number'] for i in json.load(f)}
+        replaced = superseded_prs(args.new_pr, new_body, open_prs, sys.stdout,
+                                  open_issues=open_issues)
         annotate(sys.stdout, 'notice',
                  f'{len(replaced)} open auto-fix PR(s) superseded by #{args.new_pr}')
         with open(args.out, 'w') as f:

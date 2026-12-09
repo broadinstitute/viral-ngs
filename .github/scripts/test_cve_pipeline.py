@@ -274,6 +274,13 @@ PILLOW_ISSUE = cve_issue(1151, '[CVE-2026-7777] pillow: out-of-bounds read')
 BROTLI_ISSUE = cve_issue(1142, '[CVE-2026-111497] libbrotli1: Out-of-bounds write in Brotli decoder')
 # The apt probe's answer: {(package, fixed version): the archive's candidate}.
 APT_FIX = {('apt', '3.2.1ubuntu0.1'): '3.2.1ubuntu0.1', ('libapt-pkg7.0', '3.2.1ubuntu0.1'): '3.2.1ubuntu0.1'}
+# One advisory against two copies of the same library: Ubuntu's, and conda's.
+MIXED_SCAN = {'Results': [
+    {'Target': 'x (ubuntu 26.04)', 'Class': 'os-pkgs', 'Type': 'ubuntu',
+     'Vulnerabilities': [os_finding('CVE-2026-4444', 'libssl3t64', '3.5.0-1', '3.5.0-1ubuntu0.1')]},
+    {'Target': 'opt/conda/conda-meta/openssl.json', 'Class': 'lang-pkgs', 'Type': 'conda-pkg',
+     'Vulnerabilities': [os_finding('CVE-2026-4444', 'openssl', '3.5.0', '3.5.1')]},
+]}
 
 
 class BacklogTest(unittest.TestCase):
@@ -302,15 +309,60 @@ class BacklogTest(unittest.TestCase):
         b, _ = self.backlog([PILLOW_ISSUE], APT_REPORT)
         self.assertEqual(b['waiting'], [])
 
-    def test_an_issue_with_both_ubuntu_and_conda_findings_is_not_waiting(self):
+    def test_a_mixed_issue_is_classified_on_its_ubuntu_half(self):
+        # One advisory, two copies of the library: Ubuntu's and conda's. A rebuild can
+        # clear the Ubuntu one, so the issue is classified rather than discarded -- but
+        # the conda copy is recorded, because nothing here can fix it.
+        b, _ = self.backlog([cve_issue(1160, '[CVE-2026-4444] openssl: bug')], MIXED_SCAN)
+        self.assertEqual(b['waiting'][0]['packages'],
+                         [{'name': 'libssl3t64', 'fixed': ['3.5.0-1ubuntu0.1']}])
+        self.assertEqual(b['waiting'][0]['nonos'], ['openssl'])
+
+    def test_a_mixed_issue_is_promoted_but_may_not_be_closed(self):
+        # The Ubuntu half is published, so the rebuild goes ahead. The conda half is not
+        # something a rebuild touches, so the issue must survive the merge.
+        b, _ = self.backlog([cve_issue(1160, '[CVE-2026-4444] openssl: bug')], MIXED_SCAN,
+                            {('libssl3t64', '3.5.0-1ubuntu0.1'): '3.5.0-1ubuntu0.2'})
+        self.assertEqual(b['waiting'], [])
+        self.assertEqual(b['actionable'][0]['nonos'], ['openssl'])
+        self.assertIs(b['actionable'][0]['closes'], False)
+
+    def test_an_actionable_issue_with_nothing_left_over_may_be_closed(self):
+        b, _ = self.backlog([APT_ISSUE], APT_REPORT, APT_FIX)
+        self.assertIs(b['actionable'][0]['closes'], True)
+
+    def test_an_unfixed_remainder_also_stops_the_issue_being_closed(self):
+        # Same rule as the conda case, different reason: Ubuntu has published nothing for
+        # libbar, so a merge that closed this issue would bury it -- new-ids dedups
+        # against closed issues, so it would never be refiled once the fix lands.
+        scan = os_scan(os_finding('CVE-2026-5001', 'libfoo1', '1.0', '1.0-1ubuntu0.1'),
+                       dict(os_finding('CVE-2026-5001', 'libbar1', '2.0', ''), FixedVersion=''))
+        b, _ = self.backlog([cve_issue(1161, '[CVE-2026-5001] libfoo1: bug')], scan,
+                            {('libfoo1', '1.0-1ubuntu0.1'): '1.0-1ubuntu0.1'})
+        self.assertEqual(b['actionable'][0]['unfixed'], ['libbar1'])
+        self.assertIs(b['actionable'][0]['closes'], False)
+
+    def test_a_mixed_issue_claims_credit_only_for_what_a_rebuild_clears(self):
+        # vuln_ids feeds $GITHUB_OUTPUT and the PR's "fixes" list. An advisory that only
+        # the conda copy carries must not appear there.
         scan = {'Results': [
             {'Target': 'x (ubuntu 26.04)', 'Class': 'os-pkgs', 'Type': 'ubuntu',
              'Vulnerabilities': [os_finding('CVE-2026-4444', 'libssl3t64', '3.5.0-1', '3.5.0-1ubuntu0.1')]},
             {'Target': 'conda', 'Class': 'lang-pkgs', 'Type': 'conda-pkg',
+             'Vulnerabilities': [os_finding('CVE-2026-4445', 'openssl', '3.5.0', '3.5.1')]},
+        ]}
+        issue = cve_issue(1162, '[CVE-2026-4444] openssl: bug, also CVE-2026-4445')
+        b, _ = self.backlog([issue], scan)
+        self.assertEqual(b['waiting'][0]['vuln_ids'], ['CVE-2026-4444'])
+        self.assertEqual(b['waiting'][0]['nonos'], ['openssl'])
+
+    def test_an_issue_with_no_ubuntu_finding_at_all_is_still_left_alone(self):
+        scan = {'Results': [
+            {'Target': 'conda', 'Class': 'lang-pkgs', 'Type': 'conda-pkg',
              'Vulnerabilities': [os_finding('CVE-2026-4444', 'openssl', '3.5.0', '3.5.1')]},
         ]}
         b, _ = self.backlog([cve_issue(1160, '[CVE-2026-4444] openssl: bug')], scan)
-        self.assertEqual(b['waiting'], [])
+        self.assertEqual((b['waiting'], b['actionable']), ([], []))
 
     def test_an_issue_the_scan_no_longer_reports_is_left_alone(self):
         # Closing it is the merged fix PR's job, not this scan's.
@@ -492,10 +544,29 @@ def fix_pr(number, closes, branch=None):
 
 
 class SupersededPrsTest(unittest.TestCase):
-    def superseded(self, new_number, closes, open_prs):
+    def superseded(self, new_number, closes, open_prs, open_issues=None):
         out = io.StringIO()
         body = ''.join(f'Closes #{n}\n' for n in closes)
-        return cp.superseded_prs(new_number, body, open_prs, out), out.getvalue()
+        return (cp.superseded_prs(new_number, body, open_prs, out, open_issues=open_issues),
+                out.getvalue())
+
+    def test_an_issue_closed_by_hand_is_not_work_the_old_pr_still_carries(self):
+        # #3 is gone, so the old PR's outstanding set is {1, 2}, which the new one covers.
+        # Without this, one hand-closed issue pins an obsolete PR open for good.
+        got, log = self.superseded(600, [1, 2], [fix_pr(500, [1, 2, 3])], open_issues={1, 2})
+        self.assertEqual(got, [500])
+        self.assertIn('already closed', log)
+
+    def test_a_still_open_issue_the_new_pr_leaves_out_still_blocks(self):
+        got, _ = self.superseded(600, [1, 2], [fix_pr(500, [1, 2, 3])], open_issues={1, 2, 3})
+        self.assertEqual(got, [])
+
+    def test_a_pr_whose_issues_are_all_closed_already_is_left_alone(self):
+        # Nothing to supersede, and nothing to claim: a human closed its issues, so the
+        # PR is theirs to deal with.
+        got, log = self.superseded(600, [1], [fix_pr(500, [8, 9])], open_issues={1})
+        self.assertEqual(got, [])
+        self.assertIn('leaving it alone', log)
 
     def test_a_pr_whose_every_issue_the_new_one_closes_is_superseded(self):
         got, _ = self.superseded(600, [1, 2, 3], [fix_pr(500, [1, 2])])
@@ -582,6 +653,22 @@ class CliTest(unittest.TestCase):
         # Promoted out of `waiting`, not listed in both.
         self.assertEqual(second['waiting'], [])
         self.assertEqual([e['number'] for e in waiting_before], [1144])
+
+    def test_supersedes_writes_the_pr_numbers_it_replaces(self):
+        # #500 is covered and marked; #501 closes a still-open issue this PR leaves, so it
+        # is left alone; #502's only issue is already closed, so it is nobody's to claim.
+        rc = self.run_main([
+            'supersedes', '--new-pr', '600',
+            '--new-body', self.path('PROCEED.md', 'Closes #1\nCloses #2\n'),
+            '--open-prs-json', self.path('prs.json',
+                                         [fix_pr(500, [1, 2]), fix_pr(501, [1, 3]),
+                                          fix_pr(502, [9])]),
+            '--open-issues-json', self.path('issues.json',
+                                            [{'number': 1}, {'number': 2}, {'number': 3}]),
+            '--out', self.path('superseded.txt'),
+        ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.read('superseded.txt'), '500\n')
 
     def test_new_ids(self):
         rc = self.run_main([
