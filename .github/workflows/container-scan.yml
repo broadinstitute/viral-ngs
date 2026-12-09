@@ -721,7 +721,11 @@ jobs:
   #   - inline Dockerfile mitigations that mirror an exact precedent commit
   #   - .trivyignore.yaml entries, scoped by paths/purls, with justifications
   #     that mirror existing entries
-  # Anything ambiguous, novel, or partial → skip the entire PR.
+  #   - an `ARG REBUILD_EPOCH` bump in docker/Dockerfile.baseimage, for an issue the
+  #     apt probe has promoted to `actionable`
+  # Anything ambiguous or novel → skip the entire PR. "Partial" is scoped to the
+  # batch: issues waiting on upstream, and issues an open cve-fix PR already closes,
+  # are excluded from the batch rather than counted against the all-or-nothing bar.
   # ============================================================================
   cve-fix-pr:
     # After file-issues, so this run's new issues are among the open ones. triage and
@@ -934,6 +938,8 @@ jobs:
                dependency chain, recommended fix, etc.).
             2. `.cve-fix-context/open-fix-prs.json` — every open PR with the
                `cve-fix` label (prior auto-fix runs whose PRs haven't merged yet).
+               Each entry's `body` names the issues that PR fixes, one per
+               `Closes #<N>` line.
             3. `trivy-results.json` — the most recent scan output containing ALL
                vulnerabilities (CRITICAL/HIGH/MEDIUM, fixable and non-fixable). Use `jq`
                to cross-reference CVSS data or confirm a CVE is still flagged. An issue
@@ -1113,11 +1119,36 @@ jobs:
 
             ## Dedup against in-flight auto-fix PRs
 
-            `.cve-fix-context/open-fix-prs.json` lists any unmerged auto-fix
-            PRs from prior runs. Default behavior:
-              - If an existing PR addresses some or all of the current open
-                CVE issues → SKIP, and in SKIPPED.md note the PR number(s) and
-                that the prior PR is in-flight.
+            `.cve-fix-context/open-fix-prs.json` lists any unmerged auto-fix PRs
+            from prior runs. **An in-flight PR covers the issues it actually
+            closes, and no others** — read the `Closes #<N>` lines out of each
+            PR's `body`.
+
+            So the unit of dedup is the issue, not the run. For each open CVE
+            issue, check whether some open auto-fix PR already closes it:
+              - **Covered** → that issue is **not part of your batch**. Leave it
+                out exactly as you leave out a `waiting` issue: do not count it
+                against the all-or-nothing rule, do not SKIP on its account,
+                and name it in PROCEED.md under "Not assessed" with the PR
+                number that covers it.
+              - **Every open issue covered** → there is nothing left to propose.
+                SKIP, and in SKIPPED.md note the PR number(s) and that the prior
+                PRs are in-flight.
+              - **Otherwise** → proceed with the remaining issues, the ones no
+                open PR closes.
+
+            A second auto-fix PR open alongside a first is normal and expected.
+            An earlier PR can sit unmerged for days — waiting on a human, or red
+            because some *other* CVE has no upstream fix yet and the CI Trivy
+            gate fails on it. That must not stall every later CVE behind it. If
+            you skipped the whole run whenever any auto-fix PR was open, a
+            blocked PR would silently disable auto-fix indefinitely.
+
+            Two consequences to handle explicitly:
+              - If your fix touches a file an open auto-fix PR also changes, say
+                so in PROCEED.md under "Not assessed" — name the PR and the file
+                — so the reviewer expects a rebase. Still propose the fix; an
+                ordinary merge conflict is the reviewer's to resolve.
               - Only consider superseding a prior PR if it is clearly stale
                 (e.g., references issues that have since been closed/modified)
                 AND your proposed fix is materially cleaner. Explain reasoning
@@ -1155,6 +1186,13 @@ jobs:
 
             - `<path>` — <one-line description of the change>
             <repeat per file>
+
+            ## Not assessed
+
+            - #<N> (<ID>) — <why it was left out: "waiting on the Ubuntu
+              archive" / "no fix published for <pkg>; needs a maintainer
+              decision" / "already closed by in-flight PR #<M>">
+            <repeat per issue left out of the batch; "none" if there were none>
 
             ---
 
