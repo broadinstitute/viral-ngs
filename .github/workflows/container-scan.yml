@@ -650,12 +650,6 @@ jobs:
             echo "actionable_ids=$(jq -r '.actionable_ids | join(" ")' cve-backlog/backlog.json)"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Upload the cve issue backlog
-        if: always() && steps.backlog.outcome == 'success'
-        uses: actions/upload-artifact@v7
-        with:
-          name: cve-backlog
-          path: cve-backlog/backlog.json
 
       - name: Upload the cve issue backlog
         if: always() && steps.backlog.outcome == 'success'
