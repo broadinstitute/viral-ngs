@@ -20,8 +20,9 @@ Container images are scanned for vulnerabilities using [Trivy](https://aquasecur
 - **SARIF scan**: CRITICAL/HIGH, fixable-only → uploads to GitHub Security tab
 - **JSON scan**: CRITICAL/HIGH/MEDIUM, all vulnerabilities (fixable + non-fixable), **exit-code: 0** → uploaded as artifact for comprehensive debugging and Claude analysis
 - When new fixable HIGH/CRITICAL CVEs are detected (i.e. IDs that no open or closed GH issue title names, directly or by a CVE/GHSA alias — `.github/scripts/cve_pipeline.py new-ids`), the workflow invokes Claude Sonnet 5.5 on Vertex AI to triage each one and files a GitHub issue per CVE (labels: `security`, `cve`)
-- **Auto-fix PR (`cve-fix-pr` job)**: after new issues are filed, Claude assesses *all* currently-open `cve` issues and either opens a single `cve-fix` + `security` PR — only if every open issue meets the moderate confidence bar (version-floor bump, precedent-mirroring Dockerfile mitigation, or precedent-mirroring `.trivyignore.yaml` entry; all-or-nothing) — or uploads a `SKIPPED.md` decision-log artifact. The PR is authored with a GitHub App token so it triggers the required CI checks. Its title, which is what release notes list, names the advisories it closes: the agent writes `TITLE.txt`, and `cve_pipeline.py pr-title` uses it only if it is plain text naming every closed advisory, otherwise it lists the closed issues' IDs grouped by package.
-- **Recovery / manual re-run**: the auto-fix job only fires when the scan finds a *new* CVE, so once an issue is filed the CVE is no longer "new" and a failed or skipped fix run will not retry on its own. To re-run it on demand against all currently-open `cve` issues, dispatch manually: `gh workflow run container-scan.yml -f force_fix_pr=true`
+- **Auto-fix PR (`cve-fix-pr` job)**: after new issues are filed, Claude assesses *all* currently-open `cve` issues and either opens a single `cve-fix` + `security` PR — only if every open issue meets the moderate confidence bar (version-floor bump, precedent-mirroring Dockerfile mitigation, precedent-mirroring `.trivyignore.yaml` entry, or a `REBUILD_EPOCH` bump for an issue the apt probe found `actionable`; all-or-nothing, but **issues listed as `waiting` are excluded from the batch** rather than counting as uncertain) — or uploads a `SKIPPED.md` decision-log artifact. The PR is authored with a GitHub App token so it triggers the required CI checks. Its title, which is what release notes list, names the advisories it closes: the agent writes `TITLE.txt`, and `cve_pipeline.py pr-title` uses it only if it is plain text naming every closed advisory, otherwise it lists the closed issues' IDs grouped by package.
+- **Recovery / manual re-run**: the auto-fix job fires when the scan finds a *new* CVE **or** when the apt probe reports an already-open issue as `actionable`. A fix run that failed or skipped for some other reason still will not retry on its own; to re-run it on demand against all currently-open `cve` issues, dispatch manually: `gh workflow run container-scan.yml -f force_fix_pr=true`
+- **Apt probe and the waiting/actionable lifecycle (`backlog` step in `scan`)**: `cve_pipeline.py backlog` sorts the open `cve` issues this workflow filed. An issue whose every matching finding is an Ubuntu package is **`waiting`** — no requirements pin can fix an os-package, so there is nothing for the agent to propose. The step then runs `apt-cache policy` for each waiting package **inside the image `Dockerfile.baseimage` builds `FROM`**, which is where the real `apt-get upgrade` runs, and compares with `dpkg --compare-versions`. An issue becomes **`actionable`** only when *every* package it names has a new enough candidate — a rebuild that clears only some leaves the finding in the scan and the PR's own CI would fail. `actionable_ids` widens the `cve-fix-pr` gate, which is what lets an issue filed weeks ago still get a PR: once filed, a CVE is never "new" again. `update-cve-issue-state` puts a `waiting-upstream` label on waiting issues and comments once; the label is the state, so nothing is said on the days that follow. Fails soft — a broken probe means nothing is actionable that run.
 - **Conda availability probe**: both Claude steps are preceded by `.github/scripts/probe-conda-availability.py`, which queries the conda-forge and bioconda APIs and writes `.cve-fix-context/conda-availability.json`. Per affected package it reports whether the Trivy `FixedVersion` exists on a channel, whether it is built for **both** `linux-64` and `linux-aarch64` (or is `noarch`), whether a requirements pin can fix the finding at all (`fix_shape` — an Ubuntu `os-package` or a `bundled-jar` cannot), and which other pinned packages carry a constraint that would exclude the fix version (`constrained_by`, e.g. `pyopenssl<50` capping `cryptography`). Uploaded as a workflow artifact. Before this existed the agents had no network tool at all and skipped *every* version-floor bump as unverifiable — the primary category the pipeline was built for.
 - **CI verifies ARM64, so the agent does not have to**: `docker.yml` builds all six tiers for both amd64 and native arm64 on every PR and re-scans each with Trivy, so a solver conflict from a floor bump fails required checks before merge. The auto-fix prompt says so explicitly and instructs the agent to reserve SKIP for "I cannot determine *what* the fix is", not "I cannot prove the fix works". Unproven solvability used to be the standard reason for skipping.
 - **Steering the bot via issue comments**: maintainer comments on a `cve` issue are passed to the auto-fix agent and outrank the machine-generated issue body — use them to specify or amend a fix. Comments are hard-filtered to `OWNER`/`MEMBER`/`COLLABORATOR` in the workflow's `jq`, not in the prompt: this is a public repo, so an unfiltered comments array would be an untrusted-instruction channel into an agent that edits files and opens PRs.
@@ -65,6 +66,30 @@ The Rego policy filters CVEs that are architecturally inapplicable to ephemeral 
 - **AV:L + S:U** (Local + scope unchanged) -- attacker already has code execution and impact stays within the ephemeral container
 
 Changes to this policy should be reviewed carefully. The comments in the file explain the rationale and risk for each rule.
+
+## Ubuntu packages, the layer cache, and `ARG REBUILD_EPOCH`
+
+**Never add package names to an `apt-get upgrade` line.** `apt-get upgrade` upgrades every
+installed package whether or not names follow it, so appending one changes nothing about what
+gets upgraded. What it *did* change was the `RUN` command string -- and Docker keys a layer on
+the command string, not on what that command fetches from the network. The append busted the
+layer cache, which forced a refetch from the Ubuntu archive. That was the whole mechanism, and
+nobody designed it: the list had reached fourteen packages and read like a pin list.
+
+`docker/Dockerfile.baseimage` now carries `ARG REBUILD_EPOCH`, a UTC datetime referenced from
+the first `RUN`. **Bumping it to the current time is the fix** for a CVE whose upstream fix is
+published but is not reaching the image through a cached layer. It invalidates that layer and
+everything beneath it, and because the five derivative tiers build `FROM` the baseimage, one
+bump refreshes all six. The bumped value records in git history *when* the refetch happened and
+the PR records *why* — and one bump clears every waiting os-package CVE at once.
+
+`cve-fix-pr-open` rejects any auto-fix patch that appends package names to an `apt-get upgrade`
+line. The guard is narrow by design: it matches only an added line giving `apt-get upgrade` a
+package list, so a bare `apt-get upgrade -y` and unrelated edits in the same `RUN` block (such
+as `1e1eadef`, which dropped pebble) pass.
+
+Because the PR's own CI rebuilds all twelve images and re-scans each with Trivy, **green checks
+are the proof the refetch actually cleared the CVE**. Nothing reaches quay without a human merge.
 
 ## Common Vulnerability Sources
 
@@ -113,4 +138,5 @@ When triaging a CVE:
 | `.github/workflows/docker.yml` | Build-time scanning (SARIF + JSON), amd64 + native arm64 |
 | `.github/workflows/container-scan.yml` | Daily scheduled scanning, Claude triage, auto-fix PR |
 | `.github/scripts/probe-conda-availability.py` | Pre-agent conda-forge/bioconda availability + reverse-constraint probe |
+| `.github/scripts/cve_pipeline.py` | Advisory-ID decisions: `new-ids`, `backlog` (waiting/actionable), `names`, `pr-title` |
 | `vulnerability-mitigation-status.md` | Local-only tracking doc (not committed) |
