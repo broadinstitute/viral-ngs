@@ -333,6 +333,11 @@ class TestRunInfo(TestCaseWithTmp):
         runinfo = viral_ngs.illumina.RunInfo(os.path.join(inDir, 'RunInfo-novel-fcid-and-tilecount.xml'))
         self.assertEqual(runinfo.get_machine_model(), "UNKNOWN")
 
+    def test_hiseq_x_flowcell_ids(self):
+        for fcid in ('HXXXXALXX', 'H7HXXCCXX'):
+            machines = viral_ngs.illumina.RunInfo.get_machines_for_flowcell_id(fcid)
+            self.assertEqual([m['machine'] for m in machines], ['HiSeq X Ten'])
+
 
 class TestIlluminaDir(TestCaseWithTmp):
 

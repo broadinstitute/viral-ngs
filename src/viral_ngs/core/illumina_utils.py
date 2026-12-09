@@ -426,13 +426,13 @@ class RunInfo(object):
             "lane_count" : 8,
             "note"       : "",
         },
-        r"[A-Z,0-9]{5}(?:ALXX:AL\w\w)": {
+        r"[A-Z,0-9]{5}(?:ALXX|AL\w\w)": {
             "machine"    : "HiSeq X Ten",
             "chemistry"  : "V1/V2.5 Chemistry",
             "lane_count" : 8,
             "note"       : "",
         },
-        r"[A-Z,0-9]{5}(?:CCXX:CC\w\w)": {
+        r"[A-Z,0-9]{5}(?:CCXX|CC\w\w)": {
             "machine"    : "HiSeq X Ten",
             "chemistry"  : "V2/V2.5 Chemistry",
             "lane_count" : 8,
