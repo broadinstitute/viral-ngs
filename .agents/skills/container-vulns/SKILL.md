@@ -121,14 +121,20 @@ When triaging a CVE:
 
 1. **Check the CVSS vector** -- does the Rego policy already filter it?
 2. **Identify the source package** -- use Trivy JSON output (`PkgName`, `PkgPath`, `InstalledVersion`)
-3. **Check if a fix version exists on conda-forge/bioconda** -- not just on PyPI. Run
+3. **For an Ubuntu `os-package`, skip to the archive, not conda.** No requirements pin can
+   fix one, and `probe-conda-availability.py` will say so (`fix_shape`). The question is
+   whether the Ubuntu archive has published the fixed version yet, which the daily `backlog`
+   step answers with `apt-cache policy` inside the base image. If it has, the fix is a
+   `REBUILD_EPOCH` bump; if it has not, the issue carries `waiting-upstream` and there is
+   nothing to do but wait. See the `ARG REBUILD_EPOCH` section above.
+4. **Check if a fix version exists on conda-forge/bioconda** -- not just on PyPI. Run
    `.github/scripts/probe-conda-availability.py --trivy-json trivy-results.json --cve-ids "<CVE-ID>" --out /tmp/avail.json`
    (works locally against a downloaded scan artifact) rather than checking by hand; it also
    reports which other pinned packages constrain the version you want.
-4. **Test on ARM64** -- solver conflicts are the most common failure mode. Opening a PR is
+5. **Test on ARM64** -- solver conflicts are the most common failure mode. Opening a PR is
    a legitimate way to test this: `docker.yml` builds native arm64 for every tier.
-5. **If the fix version conflicts**: consider whether the CVE is exploitable in your deployment model. Document the risk assessment in `.trivyignore.yaml` or `vulnerability-mitigation-status.md`.
-6. **If the vulnerable code is unused**: delete the binary/file inline in the Dockerfile (same RUN layer as install to avoid bloating images)
+6. **If the fix version conflicts**: consider whether the CVE is exploitable in your deployment model. Document the risk assessment in `.trivyignore.yaml` or `vulnerability-mitigation-status.md`.
+7. **If the vulnerable code is unused**: delete the binary/file inline in the Dockerfile (same RUN layer as install to avoid bloating images)
 
 ## Key Files
 
@@ -137,7 +143,7 @@ When triaging a CVE:
 | `.trivy-ignore-policy.rego` | Rego policy for class-level CVE filtering |
 | `.trivyignore.yaml` | Per-CVE exceptions, scoped by `paths` or `purls`, with justifications |
 | `.github/workflows/docker.yml` | Build-time scanning (SARIF + JSON), amd64 + native arm64 |
-| `.github/workflows/container-scan.yml` | Daily scheduled scanning, Claude triage, auto-fix PR |
+| `.github/workflows/container-scan.yml` | Daily scheduled scanning, Claude triage, apt probe, issue state, auto-fix PR |
 | `.github/scripts/probe-conda-availability.py` | Pre-agent conda-forge/bioconda availability + reverse-constraint probe |
 | `.github/scripts/cve_pipeline.py` | Advisory-ID decisions: `new-ids`, `backlog` (waiting/actionable), `names`, `pr-title` |
 | `vulnerability-mitigation-status.md` | Local-only tracking doc (not committed) |
