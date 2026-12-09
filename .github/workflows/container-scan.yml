@@ -650,9 +650,11 @@ jobs:
           # Actionable first: an issue promoted this run must lose the label even though
           # it is still listed under `waiting` (the apt probe refines, it does not remove).
           actionable=$(jq -r '[.actionable[].number] | join(" ")' cve-backlog/backlog.json)
+          # </dev/null on every gh call in the read loop below: a command that reads
+          # stdin there would swallow the rest of waiting.tsv.
           labelled() {
             [ "$(gh issue view "$1" --repo "$REPO" --json labels \
-                   --jq '[.labels[].name] | index("waiting-upstream") != null')" = true ]
+                   --jq '[.labels[].name] | index("waiting-upstream") != null' </dev/null)" = true ]
           }
           for n in $actionable; do
             if labelled "$n"; then
@@ -673,8 +675,8 @@ jobs:
               continue    # already marked; say nothing
             fi
             echo "::notice::#$number waits on the Ubuntu archive — labelling and commenting once"
-            gh issue edit "$number" --repo "$REPO" --add-label waiting-upstream
-            gh issue comment "$number" --repo "$REPO" --body "$(cat <<COMMENT
+            gh issue edit "$number" --repo "$REPO" --add-label waiting-upstream </dev/null
+            gh issue comment "$number" --repo "$REPO" </dev/null --body "$(cat <<COMMENT
           Every finding on this issue is an Ubuntu package, so no requirements pin can fix
           it — only a refetch from the archive, once Ubuntu publishes.
 
