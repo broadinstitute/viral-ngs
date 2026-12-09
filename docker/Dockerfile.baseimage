@@ -16,6 +16,21 @@ LABEL org.opencontainers.image.source="https://github.com/broadinstitute/viral-n
 # Enable conda environment activation for RUN commands
 ARG MAMBA_DOCKERFILE_ACTIVATE=1
 
+# Cache-busting rebuild stamp, as a UTC datetime.
+#
+# Docker keys a RUN layer on the command string, not on what that command
+# fetches from the network, so the apt and conda layers below would otherwise
+# serve whatever the archives held the day the cache was last written. Bumping
+# this value changes the cache key of the first RUN, which cascades through
+# every layer beneath it here and -- because the derivative images build FROM
+# this one -- through all six tiers.
+#
+# Bump it (to the current UTC time) to force a fresh fetch of all apt, conda
+# and pip packages. That is the fix for a CVE whose upstream fix is already
+# published but is not reaching us because of a cached layer; the bumped value
+# records in git history when, and the PR records why.
+ARG REBUILD_EPOCH=2026-12-09T15:30:00Z
+
 USER root
 
 # Set locale
@@ -28,13 +43,14 @@ ENV LANG="en_US.UTF-8" \
 # Remove pebble — Canonical's service manager, which the rockcraft-built
 # Ubuntu 26.04 image ships as a loose Go binary (not a deb). We never use it
 # (entrypoint is micromamba's _entrypoint.sh), and its Go stdlib carries CVEs.
-RUN rm -f /usr/bin/pebble && \
+RUN echo "rebuild epoch: ${REBUILD_EPOCH}" && \
+    rm -f /usr/bin/pebble && \
     apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     git \
     locales \
-    && apt-get upgrade -y gpgv openssl libssl3t64 openssl-provider-legacy curl libcurl4t64 libcurl3t64-gnutls libbrotli1 apt libapt-pkg7.0 libc6 libc-bin libc-gconv-modules-extra locales \
+    && apt-get upgrade -y \
     && locale-gen en_US.UTF-8 \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
