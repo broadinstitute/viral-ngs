@@ -1342,10 +1342,12 @@ jobs:
               the fixes you *can* make would be blocked behind it, which is the stall this
               prompt exists to prevent. Note the open PR in "Not assessed".
 
-            After your PR is opened, the workflow compares `Closes` lines and labels any
-            open auto-fix PR whose issues yours all closes. It will not touch one that
-            closes an issue you left out, so an honest "Not assessed" costs nothing and a
-            padded `Closes` list is actively harmful.
+            After your PR is opened, the workflow labels any open auto-fix PR whose
+            coverage yours contains — coverage being its `Closes` lines *plus* its "Still
+            open after this" entries, since a partly-fixed issue is real work that lives
+            only in that PR. It will not touch one that covers an issue you left out, so
+            an honest "Not assessed" costs nothing and a padded `Closes` list is actively
+            harmful.
 
             This matters most for `REBUILD_EPOCH`. A bump refetches **everything the
             archive has published**, not only the packages your issues name — so a later
@@ -1361,6 +1363,36 @@ jobs:
             since been closed or materially changed — and your fix is materially cleaner,
             supersede it as above and explain why in PROCEED.md.
 
+            ## Closing an issue is final — check `closes` first
+
+            An issue this workflow filed is never re-filed. `new-ids` dedups against
+            **closed** issues as well as open ones, so once an issue is closed the
+            advisory is gone from the pipeline for good: no new issue, no backlog entry,
+            no auto-fix. The Trivy gate, meanwhile, still fails the whole repo the moment
+            Ubuntu publishes a fix for the part you left behind. A wrongly closed issue is
+            therefore not a cosmetic error — it is a CVE nobody will ever be told about
+            again, plus a red X on every unrelated PR.
+
+            So, for an issue listed in `backlog.json`: **write `Closes #<N>` only when its
+            `closes` field is `true`.** When it is `false`, the issue has a remainder your
+            fix cannot clear (`unfixed` — Ubuntu has published nothing; or `nonos` — a
+            conda/pip copy a rebuild does not touch). Fix the Ubuntu half anyway, reference
+            the issue as a bare `#<N>`, and list it under "Still open after this". The next
+            scan reclassifies it on what is left, and the day the remainder becomes fixable
+            it returns as `actionable` and gets its own PR. That only works if the issue is
+            still open.
+
+            An issue that is in **neither** list has no `closes` field, because the file
+            has nothing to say about it — it has no Ubuntu finding at all. That is not a
+            reason to withhold `Closes`: if your fix clears every finding on it, close it
+            as usual. The flag governs only the issues the backlog classified.
+
+            **Never write `closes`, `fixes` or `resolves` followed by an issue number
+            anywhere outside the `## Closes` block.** GitHub treats any of them as a
+            closing reference wherever it appears, so writing one in a sentence that
+            explains why you did *not* fix an issue would close it on merge. Write the
+            bare `#<number>`, or "left for a maintainer".
+
             ## PROCEED.md structure (when you decide to open a PR)
 
             File path: `.claude-fix-pr/PROCEED.md`. Use this exact structure:
@@ -1375,7 +1407,7 @@ jobs:
             Closes #<N>
             Closes #<M>
             <one Closes line per addressed issue you may close — exact format as shown.
-            See "Closing an issue is final" below: an issue whose `closes` is false gets
+            See "Closing an issue is final" above: an issue whose `closes` is false gets
             a bare `#<N>` reference here instead, never a closing keyword.>
 
             ## Still open after this
@@ -1388,7 +1420,7 @@ jobs:
 
             <PR number of any open auto-fix PR you believe this one replaces, or "none".
             For humans to read: the workflow decides what to label by comparing `Closes`
-            lines, not by reading this.>
+            lines and "Still open after this" entries, not by reading this.>
 
             ## Per-CVE rationale
 
@@ -1411,31 +1443,7 @@ jobs:
             - `<path>` — <one-line description of the change>
             <repeat per file>
 
-            ## Closing an issue is final — check `closes` first
-
-            An issue this workflow filed is never re-filed. `new-ids` dedups against
-            **closed** issues as well as open ones, so once an issue is closed the
-            advisory is gone from the pipeline for good: no new issue, no backlog entry,
-            no auto-fix. The Trivy gate, meanwhile, still fails the whole repo the moment
-            Ubuntu publishes a fix for the part you left behind. A wrongly closed issue is
-            therefore not a cosmetic error — it is a CVE nobody will ever be told about
-            again, plus a red X on every unrelated PR.
-
-            So: **write `Closes #<N>` only when that issue's `closes` field is `true`.**
-            When it is `false`, the issue has a remainder your fix cannot clear (`unfixed`
-            — Ubuntu has published nothing; or `nonos` — a conda/pip copy a rebuild does
-            not touch). Fix the Ubuntu half anyway, reference the issue as a bare `#<N>`,
-            and list it under "Still open after this". The next scan reclassifies it on
-            what is left, and the day the remainder becomes fixable it returns as
-            `actionable` and gets its own PR. That only works if the issue is still open.
-
             ## Not assessed
-
-            **Never write `closes`, `fixes` or `resolves` followed by an issue number
-            anywhere outside the `## Closes` block.** GitHub treats any of them as a
-            closing reference wherever it appears, so "fixes #1192" in a sentence
-            explaining why you did *not* fix #1192 would close it on merge. Write
-            "#1192" on its own, or "left for a maintainer".
 
             - #<N> (<ID>) — <why it was left out, one of the reasons listed under
               "Reasons an issue is not yours today": "waiting on the Ubuntu archive" /
@@ -1811,8 +1819,11 @@ jobs:
           # was shown and replaced is one this step cannot see, so it stays open forever.
           gh pr list --repo "$GITHUB_REPOSITORY" --label cve-fix --state open \
             --limit 200 --json number,body,headRefName > "$RUNNER_TEMP/open-fix-prs.json"
-          # Which of them this PR *provably* replaces: every issue they close is closed
-          # here too, their number is lower, and their branch is one we created. Checked
+          # Which of them this PR *provably* replaces: every issue they cover is covered
+          # here too, their number is lower, and their branch is one we created. Coverage
+          # is closures plus "Still open after this" entries -- an issue can be fixed in
+          # part without being closed, so closures alone would call a PR obsolete while
+          # it held the only fix for something. Checked
           # rather than assumed -- the prompt asks the agent for a superset, but that is
           # an instruction to a model. Two runs can produce incomparable sets, and
           # telling a maintainer their PR is obsolete when it still carries the only fix

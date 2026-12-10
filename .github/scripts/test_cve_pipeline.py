@@ -403,6 +403,23 @@ class BacklogTest(unittest.TestCase):
         self.assertEqual(b['waiting'][0]['packages'],
                          [{'name': 'libok2', 'fixed': ['1:1.1~rc1+dfsg-2ubuntu0.1']}])
 
+    def test_one_unreadable_version_makes_the_whole_package_unparseable(self):
+        # "1.1, unknown" used to reduce to ["1.1"], so a candidate satisfying 1.1 made the
+        # package look fully checked -- promoted, and closable, on a version nobody read.
+        scan = os_scan(dict(os_finding('CVE-2026-6001', 'libfoo1', '1.0', ''),
+                            FixedVersion='1.0-1ubuntu0.1, unknown-version'))
+        b, _ = self.backlog([cve_issue(1170, '[CVE-2026-6001] libfoo1: bug')], scan,
+                            {('libfoo1', '1.0-1ubuntu0.1'): '1.0-1ubuntu0.1'})
+        self.assertEqual(b['actionable'], [])
+        self.assertEqual(b['waiting'][0]['unparseable'], ['libfoo1'])
+
+    def test_every_readable_version_in_a_list_is_still_kept(self):
+        scan = os_scan(dict(os_finding('CVE-2026-6002', 'libfoo1', '1.0', ''),
+                            FixedVersion='1.0-1ubuntu0.1, 2.0-1ubuntu0.1'))
+        b, _ = self.backlog([cve_issue(1171, '[CVE-2026-6002] libfoo1: bug')], scan)
+        self.assertEqual(b['waiting'][0]['packages'],
+                         [{'name': 'libfoo1', 'fixed': ['1.0-1ubuntu0.1', '2.0-1ubuntu0.1']}])
+
     def test_a_name_we_refuse_to_probe_is_unparseable_and_blocks(self):
         # A fix exists, but the name is not Debian-shaped so it never reached the probe.
         # We cannot tell whether a refetch would clear it, and the finding is fixable, so
@@ -549,6 +566,37 @@ class SupersededPrsTest(unittest.TestCase):
         body = ''.join(f'Closes #{n}\n' for n in closes)
         return (cp.superseded_prs(new_number, body, open_prs, out, open_issues=open_issues),
                 out.getvalue())
+
+    def test_a_pr_holding_a_partial_fix_is_not_superseded_without_it(self):
+        # #2's Ubuntu half is fixed in the old PR and nowhere else. Marking it superseded
+        # would invite a maintainer to discard the only fix for a still-open issue.
+        old = fix_pr(500, [1])
+        old['body'] += '\n## Still open after this\n\n#2 — conda copy of libssl\n'
+        got, log = self.superseded(600, [1], [old])
+        self.assertEqual(got, [])
+        self.assertIn('[2]', log)
+
+    def test_a_partial_fix_the_new_pr_also_carries_is_superseded(self):
+        old = fix_pr(500, [1])
+        old['body'] += '\n## Still open after this\n\n#2 — conda copy of libssl\n'
+        new_body = 'Closes #1\n\n## Still open after this\n\n#2 — conda copy of libssl\n'
+        out = io.StringIO()
+        self.assertEqual(cp.superseded_prs(600, new_body, [old], out), [500])
+
+    def test_a_partial_reference_outside_that_section_is_not_coverage(self):
+        # "Not assessed" lists issues the PR did NOT touch. Counting those as coverage
+        # would let an untouched issue supersede a PR that actually fixes it.
+        old = fix_pr(500, [1])
+        old['body'] += '\n## Not assessed\n\n#2 — waiting on the Ubuntu archive\n'
+        got, _ = self.superseded(600, [1], [old])
+        self.assertEqual(got, [500])
+
+    def test_the_partial_section_stops_at_the_next_heading(self):
+        # #3 belongs to "Not assessed" -- the PR did not touch it, so it is not coverage.
+        old = fix_pr(500, [1])
+        old['body'] += ('\n## Still open after this\n\n#2 — conda copy\n'
+                        '\n## Not assessed\n\n#3 — waiting on the archive\n')
+        self.assertEqual(cp.partial_refs(old['body']), {2})
 
     def test_an_issue_closed_by_hand_is_not_work_the_old_pr_still_carries(self):
         # #3 is gone, so the old PR's outstanding set is {1, 2}, which the new one covers.

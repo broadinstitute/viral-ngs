@@ -57,6 +57,16 @@ import sys
 ADVISORY_ID = re.compile(r'CVE-\d{4}-\d{4,}|GHSA(?:-[0-9a-z]{4}){3}', re.IGNORECASE)
 # GitHub's closing keywords ("Closes #12", "fixes #12", "Resolved: #12").
 CLOSING_REF = re.compile(r'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+#(\d+)\b', re.IGNORECASE)
+# The "## Still open after this" section of PROCEED.md: issues a PR fixes in part but
+# deliberately does NOT close, because a remainder survives it. They are real coverage --
+# the fix is in that PR and nowhere else -- so supersession has to count them.
+# `[ \t]+` after the hashes, in both the heading and the terminator: a list item like
+# `#2 - conda copy of libssl` is otherwise read as a heading, which ended the section at
+# its first entry and silently captured nothing.
+PARTIAL_SECTION = re.compile(r'^[ \t]*#{1,6}[ \t]+Still open after this[ \t]*$(.*?)'
+                             r'(?=^[ \t]*#{1,6}[ \t]+\S|\Z)',
+                             re.IGNORECASE | re.MULTILINE | re.DOTALL)
+ISSUE_REF = re.compile(r'#(\d+)\b')
 # The triage job titles issues "[<ID>] <package>: <description>". Maven packages contain
 # ':' themselves, so the package ends at the first ': '.
 ISSUE_TITLE = re.compile(r'^\[[^\]]+\]\s*(.+?):\s')
@@ -220,9 +230,13 @@ def backlog(issues, report, published=None, out=sys.stdout):
         for vuln in os_matched:
             name = vuln.get('PkgName') or ''
             raw = (vuln.get('FixedVersion') or '').strip()
-            fixed = [v.strip() for v in raw.split(',')]
-            fixed = [v for v in fixed if DEB_VERSION.fullmatch(v)]
-            if DEB_NAME.fullmatch(name) and fixed:
+            fixed = [v.strip() for v in raw.split(',') if v.strip()]
+            # EVERY component must be readable, not just one. "1.1, unknown" used to
+            # reduce to ["1.1"], and a candidate satisfying 1.1 then made the whole
+            # package look checked -- promoted, and `closes` true, with a fixed version
+            # nobody had looked at. We cannot tell which branch applies, so we say so.
+            readable = all(DEB_VERSION.fullmatch(v) for v in fixed)
+            if DEB_NAME.fullmatch(name) and fixed and readable:
                 versions = packages.setdefault(name, [])
                 versions.extend(v for v in fixed if v not in versions)
             elif not raw:
@@ -300,11 +314,27 @@ def backlog(issues, report, published=None, out=sys.stdout):
             'actionable_ids': sorted({v for e in actionable for v in e['vuln_ids']})}
 
 
+def partial_refs(body):
+    """Issue numbers a PR body says it fixes in part without closing.
+
+    Read from the `## Still open after this` section. An issue with a remainder gets a
+    bare `#N` instead of `Closes #N`, so `CLOSING_REF` alone no longer describes what a
+    PR covers -- and a PR marked superseded on closures alone can be the only place a
+    half-fix lives.
+    """
+    refs = set()
+    for m in PARTIAL_SECTION.finditer(body or ''):
+        refs.update(int(n) for n in ISSUE_REF.findall(m.group(1)))
+    return refs
+
+
 def superseded_prs(new_number, new_body, open_prs, out=sys.stdout, open_issues=None):
     """Which open auto-fix PRs the new PR provably replaces.
 
-    An auto-fix PR is replaced only when every issue it closes is also closed by the new
-    one. The workflow used to assume that, because the prompt tells the agent to cover an
+    An auto-fix PR is replaced only when every issue it covers is also covered by the new
+    one. "Covers" is closures PLUS the partial fixes listed under `Still open after this`:
+    an issue can now be fixed in part without being closed, so closures alone would call
+    a PR obsolete while it held the only fix for something. The workflow used to assume that, because the prompt tells the agent to cover an
     open PR's issues too -- but that is an instruction to a model, not a guarantee. Two
     runs can produce overlapping-but-incomparable sets (the agent judges one issue
     unfixable today), and telling a maintainer their PR is superseded when it is not
@@ -322,6 +352,8 @@ def superseded_prs(new_number, new_body, open_prs, out=sys.stdout, open_issues=N
     an obsolete PR open for good.
     """
     new_closes = {int(n) for n in CLOSING_REF.findall(new_body or '')}
+    # What the new PR actually covers: what it closes, plus what it fixes in part.
+    new_covers = new_closes | partial_refs(new_body)
     replaced = []
     for pr in sorted(open_prs, key=lambda p: p.get('number', 0)):
         number = pr.get('number')
@@ -331,7 +363,8 @@ def superseded_prs(new_number, new_body, open_prs, out=sys.stdout, open_issues=N
             annotate(out, 'notice', f'#{number} is labelled cve-fix but was not opened by '
                                     f'this workflow; leaving it alone')
             continue
-        closes = {int(n) for n in CLOSING_REF.findall(pr.get('body') or '')}
+        closes = {int(n) for n in CLOSING_REF.findall(pr.get('body') or '')} \
+            | partial_refs(pr.get('body'))
         if open_issues is not None:
             stale = closes - set(open_issues)
             if stale:
@@ -342,11 +375,11 @@ def superseded_prs(new_number, new_body, open_prs, out=sys.stdout, open_issues=N
                     continue
                 print(f'  #{number} also closes {sorted(stale)}, already closed; '
                       f'not counted against #{new_number}', file=out)
-        if closes and closes <= new_closes:
+        if closes and closes <= new_covers:
             replaced.append(number)
             print(f'  #{number} closes {sorted(closes)}: superseded by #{new_number}', file=out)
         else:
-            missing = sorted(closes - new_closes) or ['nothing it names']
+            missing = sorted(closes - new_covers) or ['nothing it names']
             print(f'  #{number} closes {sorted(closes)}: NOT superseded, '
                   f'#{new_number} leaves {missing}', file=out)
     return replaced
