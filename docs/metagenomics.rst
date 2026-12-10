@@ -49,6 +49,12 @@ structure and duplicate sequence IDs instead of accepting an unsuccessful
 upstream validation as a successful run. Stable geNomad output paths and its
 own empty-output behavior are tracked separately in GitHub issue #1149.
 
+If no genes are predicted in any input sequence, as with very short contigs,
+CheckV 1.1.1 itself fails. The wrapper then resumes CheckV with empty gene
+search results, so every contig gets the same Not-determined row ("no viral
+genes detected") that CheckV reports for such contigs in mixed input, and the
+contigs are written to ``viruses.fna``.
+
 Database preparation and compatibility
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -56,6 +62,12 @@ The database is supplied separately, not included in the image. Prepare its
 DIAMOND index with the **same image used for analysis**. The wrapper validates
 the prepared database and never downloads, rebuilds, or modifies it, making
 read-only shared database mounts possible.
+
+Pre-indexed database tarballs for these images will be published under
+``gs://pathogen-public-dbs/checkv/``, with the DIAMOND version used for the
+index in each file name. One tarball serves both ``linux/amd64`` and
+``linux/arm64``: an index built on either architecture gives the same search
+results. Building the index yourself takes about half a minute on one thread.
 
 To download the current database and build its index, run inside that image::
 
@@ -76,19 +88,28 @@ rebuild it explicitly if the image's DIAMOND version changes. Keep database
 preparation paths shell-safe because CheckV's own downloader constructs shell
 commands internally.
 
-CheckV 1.1.1's current bioconda build deliberately caps DIAMOND at 2.1.8
-(`bioconda-recipes PR #66219 <https://github.com/bioconda/bioconda-recipes/pull/66219>`_).
-With current zlib dependencies, this selects DIAMOND 2.0.4 on both supported
-architectures. Do not bypass that constraint on the strength of the upstream
-README alone: it lists a newer tested DIAMOND version, while the packaging
-change explicitly reports breakage with newer releases. Changes to this
-pairing should be checked against a real database, not just CLI help.
+The images pair CheckV 1.1.1 with DIAMOND 2.0.4. CheckV groups each contig's
+DIAMOND hits on the assumption that they are contiguous in DIAMOND's output,
+which holds for DIAMOND 2.0.x. DIAMOND 2.2.x interleaves hits from different
+contigs, so CheckV then computes AAI from subsets of a contig's genes, and the
+contig's completeness estimate depends on the other contigs in the same run:
+one test contig scores 96.97% alone but 98.86% or 100.0% in larger inputs.
+CheckV's bioconda recipe caps DIAMOND at 2.1.8
+(`bioconda-recipes PR #66219 <https://github.com/bioconda/bioconda-recipes/pull/66219>`_),
+which with current dependencies resolves to 2.0.4 on both supported
+architectures; the images keep that cap explicit. The ``test/ground_truth``
+files packaged with CheckV 1.1.1 were produced with interleaved DIAMOND output,
+so results from DIAMOND 2.0.4 legitimately differ from them. Before changing
+this pairing, confirm with a real database that a contig's results do not
+change with the rest of the input.
 
 The wrapper uses temporary path aliases so input, output, and database paths
 may contain spaces or shell metacharacters without entering CheckV's internal
 shell commands. The temporary directory itself must have a shell-safe path;
 use ``--tmp_dir`` to select one if necessary. ``--removeTmp`` removes CheckV's
 intermediates after success; ``--restart`` recomputes them instead of resuming.
+Each run deletes any previous top-level results in the output directory before
+starting CheckV, so a failed run never leaves old results looking current.
 Reuse an output directory only with the same input unless restarting.
 
 Interpretation caveats
@@ -112,9 +133,13 @@ real-database tests can be run with::
     VIRAL_NGS_CHECKV_DB=/databases/checkv-db-v1.5 \
         pytest --runslow tests/unit/classify/test_integration_checkv.py
 
-These tests check real output schemas, geNomad-style identifiers, and a
-host-flanked viral contig, along with an RNA-virus genome and an influenza
-segment. They do not require the segment to receive a Complete quality call.
+These tests check real output schemas and geNomad-style identifiers using an
+RNA-virus genome, an influenza segment, a host-flanked viral contig, and a
+contig with no predicted genes. The host-flanked contig must give its expected
+DIAMOND 2.0.4 completeness, quality tier, and host-region values, and the same
+results alone as in mixed input; the no-gene contig, run alone, must match
+CheckV's output for it in mixed input. They do not require the segment to
+receive a Complete quality call.
 
 Command reference
 -----------------

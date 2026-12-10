@@ -2,6 +2,7 @@
 import logging
 import os
 import re
+import shlex
 import shutil
 import subprocess
 
@@ -11,8 +12,8 @@ import viral_ngs.core.misc as util_misc
 
 log = logging.getLogger(__name__)
 
-# Headers verified from CheckV 1.1.1 / DB v1.5 output (DIAMOND 2.0.4),
-# not the README's older example schemas. The opt-in integration test checks them.
+# Headers verified from CheckV 1.1.1 / DB v1.5 output, not the README's older
+# example schemas. The opt-in integration test checks them.
 EMPTY_TSV_HEADERS = {
     'quality_summary.tsv': (
         'contig_id\tcontig_length\tprovirus\tproviral_length\tgene_count\t'
@@ -107,6 +108,17 @@ class CheckV(core.Tool):
                     or not os.path.isfile(os.path.join(hmm_dir, filename))):
                 raise ValueError(f'Database HMM directory has an unexpected entry: {filename!r}')
 
+    @staticmethod
+    def _no_genes_predicted(out_dir):
+        """Whether CheckV completed gene calling, found no genes, and then failed."""
+        tmp = os.path.join(out_dir, 'tmp')
+        proteins = os.path.join(tmp, 'proteins.faa')
+        # CheckV 1.1.1 creates tmp/hmmsearch only after gene calling finishes.
+        if not (os.path.isfile(proteins) and os.path.isdir(os.path.join(tmp, 'hmmsearch'))):
+            return False
+        with open(proteins) as handle:
+            return not any(line.startswith('>') for line in handle)
+
     def end_to_end(self, in_fasta, db_path, out_dir, num_threads=None,
                    trimming='default', remove_tmp=False, restart=False, quiet=False,
                    out_quality_summary=None, out_viruses_fasta=None,
@@ -114,8 +126,10 @@ class CheckV(core.Tool):
         """Run CheckV with an explicit, pre-indexed database; never modify it.
 
         Empty input produces four header-only TSVs and two empty FASTAs without
-        invoking CheckV or requiring a database index. Optional output paths are
-        copies of the corresponding top-level CheckV outputs in either case.
+        invoking CheckV or requiring a database index. Input in which no genes
+        are predicted gets CheckV's own Not-determined rows. Previous top-level
+        outputs are deleted before each run. Optional output paths are copies of
+        the corresponding top-level CheckV outputs in every case.
         """
         in_fasta, db_path, out_dir = map(os.path.abspath, (in_fasta, db_path, out_dir))
         if not os.path.isfile(in_fasta):
@@ -139,13 +153,18 @@ class CheckV(core.Tool):
                 with open(os.path.join(out_dir, filename), 'wt'):
                     pass
         else:
-            summary_path = os.path.join(out_dir, 'quality_summary.tsv')
-            previous_summary = os.stat(summary_path) if os.path.isfile(summary_path) else None
+            # Some upstream validation failures exit zero, so only outputs written
+            # by this run may satisfy the checks below. Each CheckV stage rewrites
+            # its output before a later stage reads it, so resuming is unaffected.
+            for filename in tuple(EMPTY_TSV_HEADERS) + FASTA_OUTPUTS:
+                path = os.path.join(out_dir, filename)
+                if os.path.lexists(path):
+                    os.unlink(path)
             # CheckV 1.1.1 interpolates paths into internal shell commands.
             # Safe aliases keep arbitrary caller paths out of those commands.
             with util_file.tmp_dir(prefix='checkv-') as working_dir:
                 working_dir = os.path.realpath(working_dir)
-                if re.fullmatch(r'[A-Za-z0-9_./-]+', working_dir) is None:
+                if shlex.quote(working_dir) != working_dir:
                     raise ValueError(
                         'CheckV requires a shell-safe temporary directory; '
                         'choose --tmp_dir without spaces or shell metacharacters'
@@ -166,14 +185,22 @@ class CheckV(core.Tool):
                 if quiet:
                     argv.append('--quiet')
                 log.debug('Running CheckV: %s', argv)
-                subprocess.check_call(argv, cwd=working_dir)
-            # Some upstream validation failures exit zero. The final report
-            # must have been written by this invocation, including on resume.
-            if previous_summary is not None and os.path.isfile(summary_path):
-                current_summary = os.stat(summary_path)
-                if (os.path.samestat(previous_summary, current_summary)
-                        and previous_summary.st_ctime_ns == current_summary.st_ctime_ns):
-                    raise RuntimeError('CheckV did not update its quality_summary.tsv output')
+                try:
+                    subprocess.check_call(argv, cwd=working_dir)
+                except subprocess.CalledProcessError:
+                    if not self._no_genes_predicted(out_dir):
+                        raise
+                    # CheckV 1.1.1 runs hmmsearch on the empty protein file and
+                    # fails. Empty search results and checkpoints let it finish
+                    # and write its own per-contig rows, as for mixed input.
+                    log.warning('No genes were predicted in any input sequence; '
+                                'resuming CheckV with empty gene search results')
+                    tmp = os.path.join(out_dir, 'tmp')
+                    for filename in ('hmmsearch.txt', 'hmmsearch_checkpoint',
+                                     'diamond.tsv', 'diamond_checkpoint'):
+                        with open(os.path.join(tmp, filename), 'wt'):
+                            pass
+                    subprocess.check_call([arg for arg in argv if arg != '--restart'], cwd=working_dir)
 
         for filename in tuple(EMPTY_TSV_HEADERS) + FASTA_OUTPUTS:
             if not os.path.isfile(os.path.join(out_dir, filename)):
