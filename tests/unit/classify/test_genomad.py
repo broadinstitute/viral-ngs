@@ -435,6 +435,15 @@ def test_main_genomad_single_file(genomad_inputs):
             min_number_genes=None,
             max_uscg=None,
             splits=4,
+            out_virus_summary=None,
+            out_plasmid_summary=None,
+            out_virus_genes=None,
+            out_plasmid_genes=None,
+            out_virus_fasta=None,
+            out_plasmid_fasta=None,
+            out_virus_proteins=None,
+            out_plasmid_proteins=None,
+            out_summary_json=None,
         )
 
 
@@ -463,6 +472,15 @@ def test_genomad_parser_invokes_tool(genomad_inputs):
             '--minNumberGenes', '2',
             '--maxUscg', '3',
             '--splits', '4',
+            '--outVirusSummary', '/tmp/virus_summary.tsv',
+            '--outPlasmidSummary', '/tmp/plasmid_summary.tsv',
+            '--outVirusGenes', '/tmp/virus_genes.tsv',
+            '--outPlasmidGenes', '/tmp/plasmid_genes.tsv',
+            '--outVirusFasta', '/tmp/virus.fna',
+            '--outPlasmidFasta', '/tmp/plasmid.fna',
+            '--outVirusProteins', '/tmp/virus_proteins.faa',
+            '--outPlasmidProteins', '/tmp/plasmid_proteins.faa',
+            '--outSummaryJson', '/tmp/summary.json',
         ]
         parser = metagenomics.parser_genomad(argparse.ArgumentParser())
         args = parser.parse_args(argv)
@@ -484,4 +502,120 @@ def test_genomad_parser_invokes_tool(genomad_inputs):
             min_number_genes=2,
             max_uscg=3,
             splits=4,
+            out_virus_summary='/tmp/virus_summary.tsv',
+            out_plasmid_summary='/tmp/plasmid_summary.tsv',
+            out_virus_genes='/tmp/virus_genes.tsv',
+            out_plasmid_genes='/tmp/plasmid_genes.tsv',
+            out_virus_fasta='/tmp/virus.fna',
+            out_plasmid_fasta='/tmp/plasmid.fna',
+            out_virus_proteins='/tmp/virus_proteins.faa',
+            out_plasmid_proteins='/tmp/plasmid_proteins.faa',
+            out_summary_json='/tmp/summary.json',
         )
+
+
+# Wrapper/CLI output-path keyword -> the logical name of the file it copies.
+OUT_KWARG_TO_PATH_KEY = {
+    'out_virus_summary': 'virus_summary',
+    'out_plasmid_summary': 'plasmid_summary',
+    'out_virus_genes': 'virus_genes',
+    'out_plasmid_genes': 'plasmid_genes',
+    'out_virus_fasta': 'virus_fasta',
+    'out_plasmid_fasta': 'plasmid_fasta',
+    'out_virus_proteins': 'virus_proteins',
+    'out_plasmid_proteins': 'plasmid_proteins',
+    'out_summary_json': 'summary_json',
+}
+
+
+def out_path_kwargs(dest_dir):
+    '''Map every output-path keyword to a distinct destination under dest_dir.'''
+    return {kwarg: os.path.join(dest_dir, key + '.out')
+            for kwarg, key in OUT_KWARG_TO_PATH_KEY.items()}
+
+
+def fake_genomad_run(genomad_tool, in_fasta, out_dir):
+    '''Return a check_call side effect that writes geNomad's layout with sentinels.'''
+    paths = genomad_tool.summary_paths(in_fasta, out_dir)
+
+    def _side_effect(*args, **kwargs):
+        util_file.mkdir_p(paths['summary_dir'])
+        for key in OUT_KWARG_TO_PATH_KEY.values():
+            with open(paths[key], 'wt') as outf:
+                outf.write('sentinel for %s\n' % key)
+
+    return _side_effect
+
+
+def test_end_to_end_copies_requested_outputs_on_empty_input(genomad_tool, genomad_inputs,
+                                                            empty_fasta, tmp_path):
+    # a destination directory that does not exist yet, as a WDL task would give
+    dest_dir = str(tmp_path / 'staged' / 'outputs')
+    requested = out_path_kwargs(dest_dir)
+
+    with patch('viral_ngs.classify.genomad.subprocess.check_call', autospec=True), \
+         patch('viral_ngs.classify.genomad.os.path.isdir', return_value=True):
+        genomad_tool.end_to_end(empty_fasta, genomad_inputs['db_path'],
+                                genomad_inputs['out_dir'], **requested)
+
+    paths = genomad_tool.summary_paths(empty_fasta, genomad_inputs['out_dir'])
+    for kwarg, key in OUT_KWARG_TO_PATH_KEY.items():
+        dest = requested[kwarg]
+        assert os.path.isfile(dest), f'{kwarg} was not copied'
+        with open(dest, 'rb') as got, open(paths[key], 'rb') as want:
+            assert got.read() == want.read()
+
+
+def test_end_to_end_copies_requested_outputs_after_run(genomad_tool, genomad_inputs, tmp_path):
+    in_fasta = genomad_inputs['fasta']
+    out_dir = genomad_inputs['out_dir']
+    requested = out_path_kwargs(str(tmp_path / 'staged'))
+
+    with patch('viral_ngs.classify.genomad.subprocess.check_call', autospec=True) as mock_check_call, \
+         patch('viral_ngs.classify.genomad.os.path.isdir', return_value=True):
+        mock_check_call.side_effect = fake_genomad_run(genomad_tool, in_fasta, out_dir)
+        genomad_tool.end_to_end(in_fasta, genomad_inputs['db_path'], out_dir, **requested)
+
+        mock_check_call.assert_called_once()
+
+    for kwarg, key in OUT_KWARG_TO_PATH_KEY.items():
+        with open(requested[kwarg], 'rt') as inf:
+            assert inf.read() == 'sentinel for %s\n' % key
+
+
+def test_end_to_end_raises_when_requested_output_missing(genomad_tool, genomad_inputs, tmp_path):
+    """A prefix mismatch must fail loudly rather than leave the caller a gap."""
+    with patch('viral_ngs.classify.genomad.subprocess.check_call', autospec=True), \
+         patch('viral_ngs.classify.genomad.os.path.isdir', return_value=True):
+        with pytest.raises(FileNotFoundError, match='virus_summary'):
+            genomad_tool.end_to_end(
+                genomad_inputs['fasta'],
+                genomad_inputs['db_path'],
+                genomad_inputs['out_dir'],
+                out_virus_summary=str(tmp_path / 'staged' / 'virus_summary.tsv'),
+            )
+
+
+def test_end_to_end_copy_destination_inside_out_dir_is_noop(genomad_tool, genomad_inputs,
+                                                            empty_fasta):
+    """Pointing an output path at the canonical file must not raise SameFileError."""
+    paths = genomad_tool.summary_paths(empty_fasta, genomad_inputs['out_dir'])
+
+    with patch('viral_ngs.classify.genomad.subprocess.check_call', autospec=True), \
+         patch('viral_ngs.classify.genomad.os.path.isdir', return_value=True):
+        genomad_tool.end_to_end(empty_fasta, genomad_inputs['db_path'],
+                                genomad_inputs['out_dir'],
+                                out_virus_summary=paths['virus_summary'])
+
+    assert read_tsv_header(paths['virus_summary']) == EXPECTED_VIRUS_SUMMARY_HEADER
+
+
+def test_end_to_end_without_out_paths_writes_only_the_summary_dir(genomad_tool, genomad_inputs,
+                                                                  empty_fasta):
+    out_dir = genomad_inputs['out_dir']
+
+    with patch('viral_ngs.classify.genomad.subprocess.check_call', autospec=True), \
+         patch('viral_ngs.classify.genomad.os.path.isdir', return_value=True):
+        genomad_tool.end_to_end(empty_fasta, genomad_inputs['db_path'], out_dir)
+
+    assert sorted(os.listdir(out_dir)) == ['empty_sample_summary']
