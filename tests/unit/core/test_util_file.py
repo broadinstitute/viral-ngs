@@ -371,18 +371,14 @@ FORBIDDEN_AFFIXES = [
     ('', ''),
     ('tmp', 'tmp'),
     ('.bam', '.bam'),
-    ('xms', None),
-    ('XMX', None),
-    ('xmxms', None),
-    ('sample-XmS-01_', None),
+    ('xms', 'x_s'),
+    ('XMX', 'X_X'),
+    ('xmxms', 'x_x_s'),
+    ('sample-XmS-01_', 'sample-X_S-01_'),
+    ('İxms', 'İx_s'),
 ])
 def test_sanitize_tmp_affix(s, expected):
-    out = viral_ngs.core.file._sanitize_tmp_affix(s)
-    assert not _has_forbidden(out)
-    if expected is not None:
-        assert out == expected
-    else:
-        assert out != s
+    assert viral_ngs.core.file._sanitize_tmp_affix(s) == expected
 
 
 @pytest.mark.parametrize('affixes', FORBIDDEN_AFFIXES)
@@ -460,6 +456,33 @@ def test_tmp_dir_skips_forbidden_random_part(scripted_tmp_names, tmpdir_function
     with viral_ngs.core.file.tmp_dir(prefix='pre_', dir=tmpdir_function) as d:
         assert os.path.basename(d) == 'pre_abcdefgh'
         assert sorted(os.listdir(tmpdir_function)) == ['pre_abcdefgh']
+
+
+def test_tmp_dir_sanitizes_prefix_at_name_limit(scripted_tmp_names, tmpdir_function):
+    candidate = 'abcdefgh'
+    scripted_tmp_names([candidate])
+    name_max = os.pathconf(tmpdir_function, 'PC_NAME_MAX')
+    prefix = 'xms'.ljust(name_max - len(candidate), 'a')
+    with viral_ngs.core.file.tmp_dir(prefix=prefix, dir=tmpdir_function) as d:
+        basename = os.path.basename(d)
+        assert len(os.fsencode(basename)) == name_max
+        assert not _has_forbidden(basename)
+
+
+def test_mkstempfname_accepts_byte_affixes(scripted_tmp_names, tmpdir_function):
+    scripted_tmp_names(['abcdefgh'])
+    fn = viral_ngs.core.file.mkstempfname(prefix=b'XmS_', suffix=b'.xmx', directory=os.fsencode(tmpdir_function))
+    assert os.path.isfile(fn)
+    assert os.path.basename(fn) == b'X_S_abcdefgh.x_x'
+
+
+def test_mkdtemp_accepts_byte_directory(scripted_tmp_names, tmpdir_function):
+    scripted_tmp_names(SKIPPED_NAMES + ['abcdefgh'])
+    parent = os.fsencode(tmpdir_function)
+    d = viral_ngs.core.file.mkdtemp(dir=parent)
+    assert os.path.isdir(d)
+    assert os.path.basename(d) == b'tmpabcdefgh'
+    assert os.listdir(parent) == [b'tmpabcdefgh']
 
 
 def test_forbidden_junction_of_prefix_and_random_part(scripted_tmp_names, tmpdir_function):

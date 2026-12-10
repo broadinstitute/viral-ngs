@@ -141,28 +141,31 @@ def check_paths(read=(), write=(), read_and_write=()):
 # See https://github.com/broadinstitute/viral-ngs/issues/1130
 TMP_NAME_FORBIDDEN_SUBSTRINGS = ('xms', 'xmx')
 
+# Match only the middle character so overlapping tokens (e.g. xmxms) are
+# handled in one pass, without changing the width of the affix.
+_TMP_NAME_FORBIDDEN_MIDDLE = r'(?<=x)m(?=[sx])'
+_TMP_NAME_FORBIDDEN_TEXT_RE = re.compile(_TMP_NAME_FORBIDDEN_MIDDLE, re.ASCII | re.IGNORECASE)
+_TMP_NAME_FORBIDDEN_BYTES_RE = re.compile(_TMP_NAME_FORBIDDEN_MIDDLE.encode('ascii'), re.IGNORECASE)
+
 # How many random names to try before giving up. Each random part has roughly
 # a 0.02% chance of being rejected, so this is never reached in practice.
 _TMP_NAME_MAX_TRIES = 100
 
 
 def _has_forbidden_tmp_substring(s):
-    s = s.lower()
-    return any(bad in s for bad in TMP_NAME_FORBIDDEN_SUBSTRINGS)
+    if isinstance(s, bytes):
+        return _TMP_NAME_FORBIDDEN_BYTES_RE.search(s) is not None
+    return _TMP_NAME_FORBIDDEN_TEXT_RE.search(s) is not None
 
 
 def _sanitize_tmp_affix(s):
     '''Break up any forbidden substring in a temp name prefix or suffix by
-    inserting an underscore after its first character (e.g. xms -> x_ms).'''
+    replacing its middle character with an underscore (e.g. xms -> x_s).'''
     if not s:
         return s
-    while True:
-        lower = s.lower()
-        hits = [i for i in (lower.find(bad) for bad in TMP_NAME_FORBIDDEN_SUBSTRINGS) if i >= 0]
-        if not hits:
-            return s
-        i = min(hits) + 1
-        s = s[:i] + '_' + s[i:]
+    if isinstance(s, bytes):
+        return _TMP_NAME_FORBIDDEN_BYTES_RE.sub(b'_', s)
+    return _TMP_NAME_FORBIDDEN_TEXT_RE.sub('_', s)
 
 
 def _safe_tmp_create(create, remove, suffix, prefix):
