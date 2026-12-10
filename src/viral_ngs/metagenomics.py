@@ -1623,6 +1623,114 @@ def parser_genomad(parser=argparse.ArgumentParser()):
         type=int,
         help='Split the MMseqs2 marker search to reduce memory usage.'
     )
+    parser.add_argument(
+        '--disableFindProviruses', '--disable-find-proviruses',
+        dest='disable_find_proviruses',
+        action='store_true',
+        help='Skip the geNomad find-proviruses module.'
+    )
+    parser.add_argument(
+        '--disableNnClassification', '--disable-nn-classification',
+        dest='disable_nn_classification',
+        action='store_true',
+        help='Skip the neural network and aggregated classification modules. '
+             'Saves time and memory on large inputs.'
+    )
+    parser.add_argument(
+        '--lenientTaxonomy', '--lenient-taxonomy',
+        dest='lenient_taxonomy',
+        action='store_true',
+        help='Classify virus genomes below the family rank (genus and species). '
+             'Without this, geNomad stops taxonomy at family rank.'
+    )
+    parser.add_argument(
+        '--fullIctvLineage', '--full-ictv-lineage',
+        dest='full_ictv_lineage',
+        action='store_true',
+        help='Report the full ICTV lineage of each virus, including ranks hidden '
+             'by default. Subfamily and subgenus also require --lenientTaxonomy.'
+    )
+    parser.add_argument(
+        '--sensitivity',
+        type=float,
+        help='MMseqs2 marker search sensitivity. Higher values annotate more '
+             'proteins but are slower and use more memory. geNomad default: 4.2.'
+    )
+    parser.add_argument(
+        '--skipIntegraseIdentification', '--skip-integrase-identification',
+        dest='skip_integrase_identification',
+        action='store_true',
+        help='Disable provirus boundary extension using nearby integrases.'
+    )
+    parser.add_argument(
+        '--skipTrnaIdentification', '--skip-trna-identification',
+        dest='skip_trna_identification',
+        action='store_true',
+        help='Disable provirus boundary extension using nearby tRNAs.'
+    )
+    parser.add_argument(
+        '--forceAuto', '--force-auto',
+        dest='force_auto',
+        action='store_true',
+        help='Force automatic composition estimation regardless of sample size. '
+             'Has no effect unless --enableScoreCalibration is also given.'
+    )
+    parser.add_argument(
+        '--minPlasmidMarkerEnrichment', '--min-plasmid-marker-enrichment',
+        dest='min_plasmid_marker_enrichment',
+        type=float,
+        help='Minimum plasmid marker enrichment score. May be negative.'
+    )
+    parser.add_argument(
+        '--minVirusMarkerEnrichment', '--min-virus-marker-enrichment',
+        dest='min_virus_marker_enrichment',
+        type=float,
+        help='Minimum virus marker enrichment score. May be negative.'
+    )
+    parser.add_argument(
+        '--minPlasmidHallmarks', '--min-plasmid-hallmarks',
+        dest='min_plasmid_hallmarks',
+        type=int,
+        help='Minimum number of plasmid hallmarks in identified plasmids.'
+    )
+    parser.add_argument(
+        '--minPlasmidHallmarksShortSeqs', '--min-plasmid-hallmarks-short-seqs',
+        dest='min_plasmid_hallmarks_short_seqs',
+        type=int,
+        help='Minimum number of plasmid hallmarks in plasmids shorter than 2,500 bp.'
+    )
+    parser.add_argument(
+        '--minVirusHallmarks', '--min-virus-hallmarks',
+        dest='min_virus_hallmarks',
+        type=int,
+        help='Minimum number of virus hallmarks in identified viruses.'
+    )
+    parser.add_argument(
+        '--minVirusHallmarksShortSeqs', '--min-virus-hallmarks-short-seqs',
+        dest='min_virus_hallmarks_short_seqs',
+        type=int,
+        help='Minimum number of virus hallmarks in viruses shorter than 2,500 bp.'
+    )
+    # geNomad names every output after the input file. These let a caller name
+    # the files instead, so a workflow does not have to reproduce that rule.
+    parser.add_argument('--outVirusSummary', dest='out_virus_summary', default=None,
+                        help='Also write the virus summary table to this path.')
+    parser.add_argument('--outPlasmidSummary', dest='out_plasmid_summary', default=None,
+                        help='Also write the plasmid summary table to this path.')
+    parser.add_argument('--outVirusGenes', dest='out_virus_genes', default=None,
+                        help='Also write the virus gene table to this path.')
+    parser.add_argument('--outPlasmidGenes', dest='out_plasmid_genes', default=None,
+                        help='Also write the plasmid gene table to this path.')
+    parser.add_argument('--outVirusFasta', dest='out_virus_fasta', default=None,
+                        help='Also write the virus nucleotide FASTA to this path.')
+    parser.add_argument('--outPlasmidFasta', dest='out_plasmid_fasta', default=None,
+                        help='Also write the plasmid nucleotide FASTA to this path.')
+    parser.add_argument('--outVirusProteins', dest='out_virus_proteins', default=None,
+                        help='Also write the virus protein FASTA to this path.')
+    parser.add_argument('--outPlasmidProteins', dest='out_plasmid_proteins', default=None,
+                        help='Also write the plasmid protein FASTA to this path.')
+    parser.add_argument('--outSummaryJson', dest='out_summary_json', default=None,
+                        help='Also write the summary execution-info JSON to this path.')
     cmd.common_args(parser, (('threads', None), ('loglevel', None), ('version', None), ('tmp_dir', None)))
     cmd.attach_main(parser, main_genomad, split_args=True)
     return parser
@@ -1630,6 +1738,18 @@ def main_genomad(in_fasta, database, out_dir, cleanup=False, restart=False,
                  filter_preset=None, enable_score_calibration=False,
                  composition=None, min_score=None, max_fdr=None,
                  min_number_genes=None, max_uscg=None, splits=None,
+                 disable_find_proviruses=False, disable_nn_classification=False,
+                 lenient_taxonomy=False, full_ictv_lineage=False,
+                 sensitivity=None, skip_integrase_identification=False,
+                 skip_trna_identification=False, force_auto=False,
+                 min_plasmid_marker_enrichment=None, min_virus_marker_enrichment=None,
+                 min_plasmid_hallmarks=None, min_plasmid_hallmarks_short_seqs=None,
+                 min_virus_hallmarks=None, min_virus_hallmarks_short_seqs=None,
+                 out_virus_summary=None, out_plasmid_summary=None,
+                 out_virus_genes=None, out_plasmid_genes=None,
+                 out_virus_fasta=None, out_plasmid_fasta=None,
+                 out_virus_proteins=None, out_plasmid_proteins=None,
+                 out_summary_json=None,
                  threads=None):
     '''
         Classify viral and plasmid sequences using geNomad
@@ -1650,6 +1770,29 @@ def main_genomad(in_fasta, database, out_dir, cleanup=False, restart=False,
         min_number_genes=min_number_genes,
         max_uscg=max_uscg,
         splits=splits,
+        disable_find_proviruses=disable_find_proviruses,
+        disable_nn_classification=disable_nn_classification,
+        lenient_taxonomy=lenient_taxonomy,
+        full_ictv_lineage=full_ictv_lineage,
+        sensitivity=sensitivity,
+        skip_integrase_identification=skip_integrase_identification,
+        skip_trna_identification=skip_trna_identification,
+        force_auto=force_auto,
+        min_plasmid_marker_enrichment=min_plasmid_marker_enrichment,
+        min_virus_marker_enrichment=min_virus_marker_enrichment,
+        min_plasmid_hallmarks=min_plasmid_hallmarks,
+        min_plasmid_hallmarks_short_seqs=min_plasmid_hallmarks_short_seqs,
+        min_virus_hallmarks=min_virus_hallmarks,
+        min_virus_hallmarks_short_seqs=min_virus_hallmarks_short_seqs,
+        out_virus_summary=out_virus_summary,
+        out_plasmid_summary=out_plasmid_summary,
+        out_virus_genes=out_virus_genes,
+        out_plasmid_genes=out_plasmid_genes,
+        out_virus_fasta=out_virus_fasta,
+        out_plasmid_fasta=out_plasmid_fasta,
+        out_virus_proteins=out_virus_proteins,
+        out_plasmid_proteins=out_plasmid_proteins,
+        out_summary_json=out_summary_json,
     )
 __commands__.append(('genomad', parser_genomad))
 
