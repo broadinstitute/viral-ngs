@@ -32,8 +32,8 @@ EXPECTED_GENES_HEADER = [
     'annotation_accessions', 'annotation_description',
 ]
 
-# geNomad end-to-end defaults, in the key order used by
-# genomad/utils.py::write_execution_info.
+# geNomad end-to-end defaults, in the key order of parameter_dict in
+# genomad/modules/summary.py::main, which is what write_execution_info writes.
 EXPECTED_DEFAULT_PARAMETERS = {
     'min_score': 0.7,
     'max_fdr': 0.1,
@@ -276,20 +276,34 @@ def test_end_to_end_skips_subprocess_on_whitespace_only_fasta(
                                        'whitespace_only_virus_summary.tsv'))
 
 
-@pytest.mark.parametrize('filename,gzipped,expected_prefix', [
-    ('sample.fasta', False, 'sample'),
-    ('sample.fasta.gz', True, 'sample'),
-    ('my.sample.fasta', False, 'my.sample'),
+# The four compression signatures geNomad's utils.is_compressed recognizes,
+# written here as raw magic bytes so the test does not depend on a compressor
+# being importable, and does not restate the wrapper's own constant.
+COMPRESSION_MAGIC_BY_NAME = {
+    'gzip': b'\x1f\x8b\x08\x00\x00\x00\x00\x00',
+    'bzip2': b'\x42\x5a\x68\x39\x31\x41\x59\x26',
+    'xz': b'\xfd\x37\x7a\x58\x5a\x00\x00\x04',
+    'zstd': b'\x28\xb5\x2f\xfd\x00\x58\x00\x00',
+}
+
+
+@pytest.mark.parametrize('filename,compression,expected_prefix', [
+    ('sample.fasta', None, 'sample'),
+    ('sample.fasta.gz', 'gzip', 'sample'),
+    ('my.sample.fasta', None, 'my.sample'),
     # geNomad's utils.is_compressed sniffs magic bytes, not the file name, so a
-    # gzipped file named .fasta still gets a second extension stripped.
-    ('my.sample.fasta', True, 'my'),
+    # compressed file named .fasta still gets a second extension stripped --
+    # for every format it knows, not just gzip.
+    ('my.sample.fasta', 'gzip', 'my'),
+    ('my.sample.fasta', 'bzip2', 'my'),
+    ('my.sample.fasta', 'xz', 'my'),
+    ('my.sample.fasta', 'zstd', 'my'),
 ])
-def test_summary_paths_derives_genomad_prefix(genomad_tool, tmp_path, filename, gzipped,
+def test_summary_paths_derives_genomad_prefix(genomad_tool, tmp_path, filename, compression,
                                               expected_prefix):
     in_fasta = tmp_path / filename
-    if gzipped:
-        with gzip.open(str(in_fasta), 'wt') as outf:
-            outf.write('>seq1\nACGT\n')
+    if compression:
+        in_fasta.write_bytes(COMPRESSION_MAGIC_BY_NAME[compression] + b'payload')
     else:
         in_fasta.write_text('>seq1\nACGT\n')
 
@@ -562,14 +576,36 @@ def out_path_kwargs(dest_dir):
             for kwarg, key in OUT_KWARG_TO_PATH_KEY.items()}
 
 
-def fake_genomad_run(genomad_tool, in_fasta, out_dir):
-    '''Return a check_call side effect that writes geNomad's layout with sentinels.'''
-    paths = genomad_tool.summary_paths(in_fasta, out_dir)
+# The layout geNomad 1.13.0 writes for an input named small.fasta, spelled out
+# rather than taken from summary_paths(), so that a test using it would catch
+# the wrapper drifting away from geNomad's own names.
+SMALL_FASTA_SUMMARY_DIR = 'small_summary'
+SMALL_FASTA_OUTPUTS = {
+    'virus_summary': 'small_virus_summary.tsv',
+    'plasmid_summary': 'small_plasmid_summary.tsv',
+    'virus_genes': 'small_virus_genes.tsv',
+    'plasmid_genes': 'small_plasmid_genes.tsv',
+    'virus_fasta': 'small_virus.fna',
+    'plasmid_fasta': 'small_plasmid.fna',
+    'virus_proteins': 'small_virus_proteins.faa',
+    'plasmid_proteins': 'small_plasmid_proteins.faa',
+    'summary_json': 'small_summary.json',
+}
+
+
+def fake_genomad_run(out_dir):
+    '''Return a check_call side effect that writes geNomad's layout with sentinels.
+
+    Builds the layout from hardcoded file names rather than from the wrapper's
+    own summary_paths(), so a test that round-trips through it is actually
+    checking the wrapper against geNomad's naming, not against itself.
+    '''
+    summary_dir = os.path.join(out_dir, SMALL_FASTA_SUMMARY_DIR)
 
     def _side_effect(*args, **kwargs):
-        util_file.mkdir_p(paths['summary_dir'])
-        for key in OUT_KWARG_TO_PATH_KEY.values():
-            with open(paths[key], 'wt') as outf:
+        util_file.mkdir_p(summary_dir)
+        for key, filename in SMALL_FASTA_OUTPUTS.items():
+            with open(os.path.join(summary_dir, filename), 'wt') as outf:
                 outf.write('sentinel for %s\n' % key)
 
     return _side_effect
@@ -601,7 +637,7 @@ def test_end_to_end_copies_requested_outputs_after_run(genomad_tool, genomad_inp
 
     with patch('viral_ngs.classify.genomad.subprocess.check_call', autospec=True) as mock_check_call, \
          patch('viral_ngs.classify.genomad.os.path.isdir', return_value=True):
-        mock_check_call.side_effect = fake_genomad_run(genomad_tool, in_fasta, out_dir)
+        mock_check_call.side_effect = fake_genomad_run(out_dir)
         genomad_tool.end_to_end(in_fasta, genomad_inputs['db_path'], out_dir, **requested)
 
         mock_check_call.assert_called_once()
@@ -787,7 +823,9 @@ def test_end_to_end_empty_input_summary_json_records_new_filters(genomad_tool, g
          patch('viral_ngs.classify.genomad.os.path.isdir', return_value=True):
         genomad_tool.end_to_end(empty_fasta, genomad_inputs['db_path'],
                                 genomad_inputs['out_dir'],
-                                min_plasmid_hallmarks=0,
+                                # default is 1, so an explicit 0 here is
+                                # distinguishable from "not set"
+                                min_plasmid_hallmarks_short_seqs=0,
                                 min_virus_hallmarks_short_seqs=9,
                                 min_plasmid_marker_enrichment=-2.0)
 
@@ -796,9 +834,102 @@ def test_end_to_end_empty_input_summary_json_records_new_filters(genomad_tool, g
         info = json.load(inf)
 
     expected = dict(EXPECTED_DEFAULT_PARAMETERS)
-    expected.update(min_plasmid_hallmarks=0, min_virus_hallmarks_short_seqs=9,
+    expected.update(min_plasmid_hallmarks_short_seqs=0, min_virus_hallmarks_short_seqs=9,
                     min_plasmid_marker_enrichment=-2.0)
     assert info['parameters'] == expected
+
+
+def test_end_to_end_passes_explicit_zero_filters_to_genomad(genomad_tool, genomad_inputs):
+    """An explicit 0 is a real setting, not 'unset', on the non-empty path too."""
+    with patch('viral_ngs.classify.genomad.subprocess.check_call', autospec=True) as mock_check_call, \
+         patch('viral_ngs.classify.genomad.os.path.isdir', return_value=True), \
+         patch('viral_ngs.classify.genomad.file.mkdir_p'):
+
+        genomad_tool.end_to_end(genomad_inputs['fasta'], genomad_inputs['db_path'],
+                                genomad_inputs['out_dir'],
+                                min_score=0, min_virus_hallmarks=0,
+                                min_virus_marker_enrichment=0.0, splits=0)
+
+        args = mock_check_call.call_args[0][0]
+
+    assert util_misc.list_contains(['--min-score', '0'], args)
+    assert util_misc.list_contains(['--min-virus-hallmarks', '0'], args)
+    assert util_misc.list_contains(['--min-virus-marker-enrichment', '0.0'], args)
+    assert util_misc.list_contains(['--splits', '0'], args)
+
+
+def test_end_to_end_copies_to_a_symlinked_destination(genomad_tool, genomad_inputs,
+                                                      empty_fasta, tmp_path):
+    """A destination that aliases the source must be left alone, not raise.
+
+    os.path.abspath does not resolve symlinks, so this is the case that reaches
+    shutil.copyfile and would fail with SameFileError.
+    """
+    paths = genomad_tool.summary_paths(empty_fasta, genomad_inputs['out_dir'])
+    alias_dir = tmp_path / 'alias'
+    alias_dir.mkdir()
+    alias = alias_dir / 'virus_summary.tsv'
+
+    with patch('viral_ngs.classify.genomad.subprocess.check_call', autospec=True), \
+         patch('viral_ngs.classify.genomad.os.path.isdir', return_value=True):
+        # write the layout first, then point a symlink at the canonical file
+        genomad_tool.end_to_end(empty_fasta, genomad_inputs['db_path'],
+                                genomad_inputs['out_dir'])
+        alias.symlink_to(paths['virus_summary'])
+
+        genomad_tool.end_to_end(empty_fasta, genomad_inputs['db_path'],
+                                genomad_inputs['out_dir'],
+                                out_virus_summary=str(alias))
+
+    assert read_tsv_header(paths['virus_summary']) == EXPECTED_VIRUS_SUMMARY_HEADER
+
+
+@pytest.mark.parametrize('suffix', ['', '.gz', '.bz2', '.xz', '.zst'])
+def test_end_to_end_detects_empty_input_in_every_compressed_form(
+        genomad_tool, genomad_inputs, tmp_path, suffix):
+    """A negative control is still a negative control once it is compressed.
+
+    The prefix drops the compression extension, so all five land in the same
+    sample_summary/ directory.
+    """
+    in_fasta = tmp_path / ('sample.fasta' + suffix)
+    with util_file.open_or_gzopen(str(in_fasta), 'wt') as outf:
+        outf.write('')
+
+    out_dir = str(tmp_path / ('out' + suffix))
+
+    with patch('viral_ngs.classify.genomad.subprocess.check_call', autospec=True) as mock_check_call, \
+         patch('viral_ngs.classify.genomad.os.path.isdir', return_value=True):
+
+        genomad_tool.end_to_end(str(in_fasta), genomad_inputs['db_path'], out_dir)
+
+        mock_check_call.assert_not_called()
+
+    summary_dir = os.path.join(out_dir, 'sample_summary')
+    assert read_tsv_header(os.path.join(summary_dir, 'sample_virus_summary.tsv')) == \
+        EXPECTED_VIRUS_SUMMARY_HEADER
+
+
+def test_end_to_end_handles_a_compressed_fasta_not_named_as_compressed(
+        genomad_tool, genomad_inputs, tmp_path):
+    """A small gzipped FASTA named .fasta must not crash the emptiness check.
+
+    open_or_gzopen picks its decompressor from the file name, so this file
+    arrives as undecodable bytes. It is not an empty FASTA, and geNomad, which
+    sniffs content, can read it.
+    """
+    in_fasta = tmp_path / 'misnamed.fasta'
+    with gzip.open(str(in_fasta), 'wt') as outf:
+        outf.write('>seq1\nACGTACGTACGT\n')
+
+    with patch('viral_ngs.classify.genomad.subprocess.check_call', autospec=True) as mock_check_call, \
+         patch('viral_ngs.classify.genomad.os.path.isdir', return_value=True), \
+         patch('viral_ngs.classify.genomad.file.mkdir_p'):
+
+        genomad_tool.end_to_end(str(in_fasta), genomad_inputs['db_path'],
+                                genomad_inputs['out_dir'])
+
+        mock_check_call.assert_called_once()
 
 
 def test_genomad_parser_passes_new_options(genomad_inputs):
@@ -835,3 +966,23 @@ def test_genomad_parser_passes_new_options(genomad_inputs):
         assert kwargs[name] is True, f'{name} did not reach the wrapper'
     for name, (_, value) in NEW_VALUE_OPTIONS.items():
         assert kwargs[name] == value, f'{name} did not reach the wrapper'
+
+
+@pytest.mark.parametrize('spelling', ['--filterPreset', '--filter-preset'])
+@pytest.mark.parametrize('preset', ['conservative', 'relaxed'])
+def test_genomad_parser_accepts_filter_preset(genomad_inputs, spelling, preset):
+    from viral_ngs import metagenomics
+
+    with patch('viral_ngs.metagenomics.genomad.Genomad') as mock_genomad:
+        parser = metagenomics.parser_genomad(argparse.ArgumentParser())
+        args = parser.parse_args([
+            genomad_inputs['fasta'],
+            genomad_inputs['db_path'],
+            genomad_inputs['out_dir'],
+            spelling, preset,
+        ])
+        args.func_main(args)
+
+        kwargs = mock_genomad.return_value.end_to_end.call_args[1]
+
+    assert kwargs['filter_preset'] == preset

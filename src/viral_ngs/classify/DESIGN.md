@@ -413,8 +413,9 @@ after the input file, so the public surface is
 `<out_dir>/<prefix>_summary/`, where `<prefix>` is the input basename with its
 extension removed, and a second extension removed when the file is actually
 compressed. geNomad decides "actually compressed" by reading the file's first
-bytes rather than its name, and `Genomad._output_prefix` follows it in that, so
-a gzipped file named `.fasta` derives the same prefix either way.
+bytes rather than its name — gzip, bzip2, xz or zstd — and
+`Genomad._output_prefix` follows it in that, so a compressed file named
+`.fasta` derives the same prefix either way.
 
 ### Output Path Contract
 
@@ -439,8 +440,9 @@ static output paths without reimplementing that rule. The optional `--outVirusSu
 `--outPlasmidSummary`, `--outVirusGenes`, `--outPlasmidGenes`, `--outVirusFasta`,
 `--outPlasmidFasta`, `--outVirusProteins`, `--outPlasmidProteins` and
 `--outSummaryJson` arguments copy the corresponding file to a path the caller
-picks. Missing parent directories are created; a destination that resolves to
-the source file is left alone; a requested file that was not produced raises
+picks. Missing parent directories are created; a destination that is the source
+file, including through a symlink or hard link, is left alone; a requested file
+that was not produced raises
 `FileNotFoundError` rather than silently leaving a gap, since the only realistic
 cause is the prefix rule having drifted from geNomad's.
 

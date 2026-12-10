@@ -42,10 +42,10 @@ GENOMAD_GENES_HEADER = (
     'annotation_accessions', 'annotation_description',
 )
 
-# The key order here is write_execution_info's key order, which is deliberately
-# preserved when the parameters are serialized. It is NOT the positional order
-# geNomad's set_preset_values() uses -- there the marker-enrichment and hallmark
-# groups are swapped -- which is why the presets below are keyed by name too.
+# The key order here is that of parameter_dict in summary.py::main, which is what
+# write_execution_info serializes. It is NOT the positional order geNomad's
+# set_preset_values() uses -- there the marker-enrichment and hallmark groups are
+# swapped -- which is why the presets below are keyed by name too.
 GENOMAD_SUMMARY_DEFAULTS = {
     'min_score': 0.7,
     'max_fdr': 0.1,
@@ -85,10 +85,22 @@ GENOMAD_FILTER_PRESETS = {
     },
 }
 
-# Magic bytes for the compression formats geNomad's utils.is_compressed detects.
-# It sniffs content rather than the file name, and so do we, because the output
-# prefix depends on the answer.
-GENOMAD_COMPRESSION_MAGIC = (b'\x1f\x8b', b'BZh', b'\xfd7zXZ\x00')
+# Magic bytes for the four compression formats geNomad's utils.is_compressed
+# detects: gzip, bzip2, xz and zstd. It sniffs content rather than the file name,
+# and so do we, because the output prefix depends on the answer. The helpers in
+# core/file.py all dispatch on the file name instead, so none of them answers
+# this question.
+#
+# Deliberately not promoted to core/file.py: this is geNomad's list, not ours.
+# core.file.open_or_gzopen also handles lz4, which geNomad does not, and adding
+# lz4 here to match would silently give an .lz4 input the wrong prefix, since
+# geNomad would treat it as uncompressed and keep the second extension.
+GENOMAD_COMPRESSION_MAGIC = (
+    b'\x1f\x8b',                  # gzip
+    b'\x42\x5a\x68',              # bzip2
+    b'\xfd\x37\x7a\x58\x5a\x00\x00',  # xz
+    b'\x28\xb5\x2f\xfd',          # zstd
+)
 
 class Genomad(core.Tool):
 
@@ -165,12 +177,18 @@ class Genomad(core.Tool):
         if file_size == 0:
             return True
 
-        # For small files, check content
+        # For small files, check content. open_or_gzopen picks its decompressor
+        # from the file name, so a compressed file that does not advertise it in
+        # its name arrives here as undecodable bytes; that is not an empty FASTA,
+        # and geNomad, which sniffs the content, can still read it.
         if file_size <= 1024:
-            with file.open_or_gzopen(fasta_file, 'rt') as f:
-                content = f.read()
-                if content.strip() == '':
-                    return True
+            try:
+                with file.open_or_gzopen(fasta_file, 'rt') as f:
+                    content = f.read()
+            except UnicodeDecodeError:
+                return False
+            if content.strip() == '':
+                return True
 
         # For files >1024 bytes, assume non-empty for performance
         return False
@@ -179,7 +197,7 @@ class Genomad(core.Tool):
     def _is_compressed(path):
         '''Detect compression the way geNomad does, by magic bytes not file name.'''
         with open(path, 'rb') as inf:
-            head = inf.read(6)
+            head = inf.read(8)
         return any(head.startswith(magic) for magic in GENOMAD_COMPRESSION_MAGIC)
 
     @classmethod
@@ -296,7 +314,12 @@ class Genomad(core.Tool):
                     f"so it cannot be copied to {dest}")
             src_abs = os.path.abspath(src)
             dest_abs = os.path.abspath(dest)
+            # Leave the file alone when the destination is the source. abspath
+            # alone would miss a symlink, a hard link or a symlinked parent
+            # directory, and copyfile raises SameFileError on all of those.
             if src_abs == dest_abs:
+                continue
+            if os.path.exists(dest_abs) and os.path.samefile(src_abs, dest_abs):
                 continue
             dest_dir = os.path.dirname(dest_abs)
             if dest_dir:
