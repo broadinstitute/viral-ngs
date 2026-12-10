@@ -308,6 +308,13 @@ class Genomad(core.Tool):
                    enable_score_calibration=False, composition=None,
                    min_score=None, max_fdr=None, min_number_genes=None,
                    max_uscg=None, splits=None,
+                   disable_find_proviruses=False, disable_nn_classification=False,
+                   lenient_taxonomy=False, full_ictv_lineage=False,
+                   sensitivity=None, skip_integrase_identification=False,
+                   skip_trna_identification=False, force_auto=False,
+                   min_plasmid_marker_enrichment=None, min_virus_marker_enrichment=None,
+                   min_plasmid_hallmarks=None, min_plasmid_hallmarks_short_seqs=None,
+                   min_virus_hallmarks=None, min_virus_hallmarks_short_seqs=None,
                    out_virus_summary=None, out_plasmid_summary=None,
                    out_virus_genes=None, out_plasmid_genes=None,
                    out_virus_fasta=None, out_plasmid_fasta=None,
@@ -330,6 +337,20 @@ class Genomad(core.Tool):
           min_number_genes: Minimum number of genes required for classification.
           max_uscg: Maximum allowed universal single copy genes.
           splits: Split data for MMseqs2 marker search to reduce memory usage.
+          disable_find_proviruses: Skip the find-proviruses module.
+          disable_nn_classification: Skip the neural network classification modules.
+          lenient_taxonomy: Classify viruses below the family rank.
+          full_ictv_lineage: Report the full ICTV lineage of each virus.
+          sensitivity: MMseqs2 marker search sensitivity.
+          skip_integrase_identification: Do not extend provirus boundaries using integrases.
+          skip_trna_identification: Do not extend provirus boundaries using tRNAs.
+          force_auto: Force automatic composition estimation regardless of sample size.
+          min_plasmid_marker_enrichment: Minimum plasmid marker enrichment score.
+          min_virus_marker_enrichment: Minimum virus marker enrichment score.
+          min_plasmid_hallmarks: Minimum number of plasmid hallmarks.
+          min_plasmid_hallmarks_short_seqs: Minimum plasmid hallmarks below 2,500 bp.
+          min_virus_hallmarks: Minimum number of virus hallmarks.
+          min_virus_hallmarks_short_seqs: Minimum virus hallmarks below 2,500 bp.
           out_virus_summary: Copy the virus summary table here (optional).
           out_plasmid_summary: Copy the plasmid summary table here (optional).
           out_virus_genes: Copy the virus gene table here (optional).
@@ -361,6 +382,13 @@ class Genomad(core.Tool):
             min_number_genes=min_number_genes,
             max_uscg=max_uscg,
             splits=splits,
+            sensitivity=sensitivity,
+            min_plasmid_marker_enrichment=min_plasmid_marker_enrichment,
+            min_virus_marker_enrichment=min_virus_marker_enrichment,
+            min_plasmid_hallmarks=min_plasmid_hallmarks,
+            min_plasmid_hallmarks_short_seqs=min_plasmid_hallmarks_short_seqs,
+            min_virus_hallmarks=min_virus_hallmarks,
+            min_virus_hallmarks_short_seqs=min_virus_hallmarks_short_seqs,
         )
 
         # Create output directory
@@ -379,6 +407,12 @@ class Genomad(core.Tool):
                     max_fdr=max_fdr,
                     min_number_genes=min_number_genes,
                     max_uscg=max_uscg,
+                    min_plasmid_marker_enrichment=min_plasmid_marker_enrichment,
+                    min_virus_marker_enrichment=min_virus_marker_enrichment,
+                    min_plasmid_hallmarks=min_plasmid_hallmarks,
+                    min_plasmid_hallmarks_short_seqs=min_plasmid_hallmarks_short_seqs,
+                    min_virus_hallmarks=min_virus_hallmarks,
+                    min_virus_hallmarks_short_seqs=min_virus_hallmarks_short_seqs,
                 ),
             )
         else:
@@ -408,6 +442,34 @@ class Genomad(core.Tool):
                 opts['--max-uscg'] = max_uscg
             if splits is not None:
                 opts['--splits'] = splits
+            if disable_find_proviruses:
+                opts['--disable-find-proviruses'] = None
+            if disable_nn_classification:
+                opts['--disable-nn-classification'] = None
+            if lenient_taxonomy:
+                opts['--lenient-taxonomy'] = None
+            if full_ictv_lineage:
+                opts['--full-ictv-lineage'] = None
+            if sensitivity is not None:
+                opts['--sensitivity'] = sensitivity
+            if skip_integrase_identification:
+                opts['--skip-integrase-identification'] = None
+            if skip_trna_identification:
+                opts['--skip-trna-identification'] = None
+            if force_auto:
+                opts['--force-auto'] = None
+            if min_plasmid_marker_enrichment is not None:
+                opts['--min-plasmid-marker-enrichment'] = min_plasmid_marker_enrichment
+            if min_virus_marker_enrichment is not None:
+                opts['--min-virus-marker-enrichment'] = min_virus_marker_enrichment
+            if min_plasmid_hallmarks is not None:
+                opts['--min-plasmid-hallmarks'] = min_plasmid_hallmarks
+            if min_plasmid_hallmarks_short_seqs is not None:
+                opts['--min-plasmid-hallmarks-short-seqs'] = min_plasmid_hallmarks_short_seqs
+            if min_virus_hallmarks is not None:
+                opts['--min-virus-hallmarks'] = min_virus_hallmarks
+            if min_virus_hallmarks_short_seqs is not None:
+                opts['--min-virus-hallmarks-short-seqs'] = min_virus_hallmarks_short_seqs
 
             # Execute geNomad with correct argument order: end-to-end INPUT OUTPUT DATABASE
             self.execute('genomad', ['end-to-end', in_fasta, out_dir, db_path], options=opts)
@@ -432,16 +494,31 @@ class Genomad(core.Tool):
     def _validate_end_to_end_options(self, filter_preset=None, composition=None,
                                      min_score=None, max_fdr=None,
                                      min_number_genes=None, max_uscg=None,
-                                     splits=None):
+                                     splits=None, sensitivity=None,
+                                     min_plasmid_marker_enrichment=None,
+                                     min_virus_marker_enrichment=None,
+                                     min_plasmid_hallmarks=None,
+                                     min_plasmid_hallmarks_short_seqs=None,
+                                     min_virus_hallmarks=None,
+                                     min_virus_hallmarks_short_seqs=None):
         valid_presets = (None, 'conservative', 'relaxed')
         if filter_preset not in valid_presets:
             raise ValueError("filter_preset must be one of: conservative, relaxed")
 
+        # All ten summary filters geNomad itself refuses to combine with a
+        # preset. Catching them here keeps the error ours rather than a geNomad
+        # exit code partway through a long run.
         explicit_filters = {
             'min_score': min_score,
             'max_fdr': max_fdr,
             'min_number_genes': min_number_genes,
             'max_uscg': max_uscg,
+            'min_plasmid_marker_enrichment': min_plasmid_marker_enrichment,
+            'min_virus_marker_enrichment': min_virus_marker_enrichment,
+            'min_plasmid_hallmarks': min_plasmid_hallmarks,
+            'min_plasmid_hallmarks_short_seqs': min_plasmid_hallmarks_short_seqs,
+            'min_virus_hallmarks': min_virus_hallmarks,
+            'min_virus_hallmarks_short_seqs': min_virus_hallmarks_short_seqs,
         }
         if filter_preset and any(value is not None for value in explicit_filters.values()):
             raise ValueError(
@@ -461,3 +538,16 @@ class Genomad(core.Tool):
             raise ValueError("max_uscg must be non-negative")
         if splits is not None and splits < 0:
             raise ValueError("splits must be non-negative")
+        if sensitivity is not None and sensitivity < 0:
+            raise ValueError("sensitivity must be non-negative")
+        hallmark_counts = {
+            'min_plasmid_hallmarks': min_plasmid_hallmarks,
+            'min_plasmid_hallmarks_short_seqs': min_plasmid_hallmarks_short_seqs,
+            'min_virus_hallmarks': min_virus_hallmarks,
+            'min_virus_hallmarks_short_seqs': min_virus_hallmarks_short_seqs,
+        }
+        for name, value in hallmark_counts.items():
+            if value is not None and value < 0:
+                raise ValueError(f"{name} must be non-negative")
+        # The marker enrichment scores are deliberately unbounded below:
+        # geNomad's own --relaxed preset sets them to -100.
