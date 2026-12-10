@@ -17,10 +17,15 @@ so the matching rules are unit-tested instead of living in inline bash.
             fix agent is asked for a REBUILD_EPOCH bump.
   supersedes
             Which open auto-fix PRs a newly opened one provably replaces: every issue
-            they close is closed by the new PR too, their number is lower, and their
-            branch is one this workflow created. Checked rather than assumed, so a
-            maintainer is never told a PR is obsolete while it still carries the only
-            fix for something.
+            they cover -- closures plus partial fixes listed under "Still open after
+            this" -- is CLOSED by the new PR, their number is lower, and their branch is
+            one this workflow created. Checked rather than assumed, so a maintainer is
+            never told a PR is obsolete while it still carries the only fix for something.
+  check-pr-body
+            Refuse the agent's PROCEED.md before it becomes a PR body: it must not close
+            an issue the backlog marked `closes: false`, must not close anything that is
+            not an open cve issue, and must not claim coverage of an issue that does not
+            exist. Exit 1 if it must not be opened.
   names     Exit 0 if --text names --id as a whole ID, 1 if not: the file-issues job's
             check that an issue title will be recognized by new-ids.
   pr-title  Title for the auto-fix PR. Uses the agent's TITLE.txt when it is one line of
@@ -38,6 +43,8 @@ Usage:
     cve_pipeline.py supersedes --new-pr 1234 --new-body PROCEED.md \\
         --open-prs-json open-fix-prs.json --open-issues-json open-issues.json \\
         --out superseded.txt
+    cve_pipeline.py check-pr-body --pr-body PROCEED.md \\
+        --backlog-json backlog.json --issues-json open-issues.json
     cve_pipeline.py names --id CVE-2026-1123 --text "$title"
     cve_pipeline.py pr-title --title-file .claude-fix-pr/TITLE.txt \\
         --pr-body .claude-fix-pr/PROCEED.md \\
@@ -56,7 +63,11 @@ import sys
 
 ADVISORY_ID = re.compile(r'CVE-\d{4}-\d{4,}|GHSA(?:-[0-9a-z]{4}){3}', re.IGNORECASE)
 # GitHub's closing keywords ("Closes #12", "fixes #12", "Resolved: #12").
-CLOSING_REF = re.compile(r'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+#(\d+)\b', re.IGNORECASE)
+# `[ \t]+`, not `\s+`: `\s` spans newlines, so a bare `#12` on the line after a
+# `## Closes` heading read as "Closes #12" -- the normal shape of a PR that fixes an
+# issue in part and deliberately leaves it open. GitHub wants keyword and reference on
+# one line, so this also matches what GitHub itself acts on more closely.
+CLOSING_REF = re.compile(r'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?[ \t]+#(\d+)\b', re.IGNORECASE)
 # The "## Still open after this" section of PROCEED.md: issues a PR fixes in part but
 # deliberately does NOT close, because a remainder survives it. They are real coverage --
 # the fix is in that PR and nowhere else -- so supersession has to count them.
@@ -103,10 +114,24 @@ def tracking_issue(advisory_id, issues):
     return next((i for i in issues if mentions(i['title'], advisory_id)), None)
 
 
+# What docker.yml's gating scan acts on (`severity: CRITICAL,HIGH`). trivy-results.json is
+# deliberately generated WIDER than this -- `severity: CRITICAL,HIGH,MEDIUM` and
+# `ignore-unfixed: false` -- so that downstream readers get the fuller picture, and
+# because tools disagree about severity. So every decision here that mirrors the gate
+# narrows explicitly rather than assuming the file is already narrow.
+GATE_SEVERITIES = ('HIGH', 'CRITICAL')
+# Stands in for a finding Trivy gave no PkgName. Never passed to apt.
+UNNAMED = '(unnamed package)'
+
+
+def at_gate_severity(vuln):
+    return (vuln.get('Severity') or '').upper() in GATE_SEVERITIES
+
+
 def fixable_findings(report):
     for result in report.get('Results') or []:
         for vuln in result.get('Vulnerabilities') or []:
-            if vuln.get('Severity') in ('HIGH', 'CRITICAL') and vuln.get('FixedVersion'):
+            if at_gate_severity(vuln) and vuln.get('FixedVersion'):
                 yield vuln
 
 
@@ -210,8 +235,18 @@ def backlog(issues, report, published=None, out=sys.stdout):
         if not ids or not _filed_by_this_workflow(issue):
             continue
         wanted = {i.upper() for i in ids}
-        matched = [(is_os, vuln) for names, is_os, vuln in findings if names & wanted]
+        found = [(is_os, vuln) for names, is_os, vuln in findings if names & wanted]
+        if not found:
+            continue
+        # Narrow to what the gate acts on. trivy-results.json carries MEDIUM too, and a
+        # MEDIUM has no bearing on any decision made here: it never fails CI, so it must
+        # not hold an issue in `waiting`, must not force `closes` false and keep an issue
+        # open for ever, and must not on its own justify a 12-image rebuild.
+        matched = [(is_os, vuln) for is_os, vuln in found if at_gate_severity(vuln)]
         if not matched:
+            print(f'  #{issue["number"]} {",".join(ids)}: not classified; all '
+                  f'{len(found)} matching finding(s) are below {"/".join(GATE_SEVERITIES)}',
+                  file=out)
             continue
         # Partition, rather than discard. One advisory can hit the same library twice: the
         # Ubuntu system copy in an `os-pkgs` result, and a conda copy in a library one. A
@@ -236,6 +271,14 @@ def backlog(issues, report, published=None, out=sys.stdout):
             # package look checked -- promoted, and `closes` true, with a fixed version
             # nobody had looked at. We cannot tell which branch applies, so we say so.
             readable = all(DEB_VERSION.fullmatch(v) for v in fixed)
+            if not name:
+                # Nothing to name in a comment and nothing to hand the probe. With a fix
+                # published we must still not promote -- we cannot check it. With none, it
+                # can never fail CI, so it is not a remainder and must not clear `closes`:
+                # that would hold the issue open for ever with nothing to show for it.
+                if raw and UNNAMED not in unparseable:
+                    unparseable.append(UNNAMED)
+                continue
             if DEB_NAME.fullmatch(name) and fixed and readable:
                 versions = packages.setdefault(name, [])
                 versions.extend(v for v in fixed if v not in versions)
@@ -287,7 +330,7 @@ def backlog(issues, report, published=None, out=sys.stdout):
                                # issue has to stay open so a later scan reclassifies it.
                                # `new-ids` dedups against closed issues too, so closing
                                # early would bury the remainder for good.
-                               'closes': not unfixed and not nonos})
+                               'closes': not [n for n in unfixed if n] and not nonos})
         else:
             waiting.append(entry)
 
@@ -314,6 +357,12 @@ def backlog(issues, report, published=None, out=sys.stdout):
             'actionable_ids': sorted({v for e in actionable for v in e['vuln_ids']})}
 
 
+def _lf(body):
+    """Line endings normalised. A PR body edited in GitHub's web UI comes back CRLF, and
+    every `$`-anchored pattern here would stop matching."""
+    return (body or '').replace('\r\n', '\n').replace('\r', '\n')
+
+
 def partial_refs(body):
     """Issue numbers a PR body says it fixes in part without closing.
 
@@ -323,7 +372,7 @@ def partial_refs(body):
     half-fix lives.
     """
     refs = set()
-    for m in PARTIAL_SECTION.finditer(body or ''):
+    for m in PARTIAL_SECTION.finditer(_lf(body)):
         refs.update(int(n) for n in ISSUE_REF.findall(m.group(1)))
     return refs
 
@@ -331,10 +380,14 @@ def partial_refs(body):
 def superseded_prs(new_number, new_body, open_prs, out=sys.stdout, open_issues=None):
     """Which open auto-fix PRs the new PR provably replaces.
 
-    An auto-fix PR is replaced only when every issue it covers is also covered by the new
-    one. "Covers" is closures PLUS the partial fixes listed under `Still open after this`:
-    an issue can now be fixed in part without being closed, so closures alone would call
-    a PR obsolete while it held the only fix for something. The workflow used to assume that, because the prompt tells the agent to cover an
+    An auto-fix PR is replaced only when the new one CLOSES every issue it covers, where
+    covering is its `Closes` lines plus the partial fixes listed under `Still open after
+    this`. Both halves of that matter:
+      - counting partial fixes, because an issue can now be fixed without being closed,
+        so closures alone would call a PR obsolete while it held the only fix for one;
+      - requiring a closure on the new side, because two PRs can fix *different parts* of
+        one issue and the issue number does not say which part. A partial fix is retired
+        only by a PR that finishes the job. The workflow used to assume that, because the prompt tells the agent to cover an
     open PR's issues too -- but that is an instruction to a model, not a guarantee. Two
     runs can produce overlapping-but-incomparable sets (the agent judges one issue
     unfixable today), and telling a maintainer their PR is superseded when it is not
@@ -351,9 +404,7 @@ def superseded_prs(new_number, new_body, open_prs, out=sys.stdout, open_issues=N
     older PR covers ground the new one misses -- without this, one hand-closed issue pins
     an obsolete PR open for good.
     """
-    new_closes = {int(n) for n in CLOSING_REF.findall(new_body or '')}
-    # What the new PR actually covers: what it closes, plus what it fixes in part.
-    new_covers = new_closes | partial_refs(new_body)
+    new_closes = {int(n) for n in CLOSING_REF.findall(_lf(new_body))}
     replaced = []
     for pr in sorted(open_prs, key=lambda p: p.get('number', 0)):
         number = pr.get('number')
@@ -363,7 +414,12 @@ def superseded_prs(new_number, new_body, open_prs, out=sys.stdout, open_issues=N
             annotate(out, 'notice', f'#{number} is labelled cve-fix but was not opened by '
                                     f'this workflow; leaving it alone')
             continue
-        closes = {int(n) for n in CLOSING_REF.findall(pr.get('body') or '')} \
+        # The old PR's coverage: closures plus partial fixes. Both must be matched by a
+        # CLOSURE in the new PR. Matching a partial with a partial would retire a PR
+        # holding the conda half of an issue on the strength of one holding its Ubuntu
+        # half -- same issue number, different work, and the comment we post tells the
+        # maintainer there is nothing to salvage.
+        closes = {int(n) for n in CLOSING_REF.findall(_lf(pr.get('body')))} \
             | partial_refs(pr.get('body'))
         if open_issues is not None:
             stale = closes - set(open_issues)
@@ -375,14 +431,71 @@ def superseded_prs(new_number, new_body, open_prs, out=sys.stdout, open_issues=N
                     continue
                 print(f'  #{number} also closes {sorted(stale)}, already closed; '
                       f'not counted against #{new_number}', file=out)
-        if closes and closes <= new_covers:
+        if closes and closes <= new_closes:
             replaced.append(number)
             print(f'  #{number} closes {sorted(closes)}: superseded by #{new_number}', file=out)
         else:
-            missing = sorted(closes - new_covers) or ['nothing it names']
+            missing = sorted(closes - new_closes) or ['nothing it names']
             print(f'  #{number} closes {sorted(closes)}: NOT superseded, '
                   f'#{new_number} leaves {missing}', file=out)
     return replaced
+
+
+def check_pr_body(pr_body, backlog_json, issues, out=sys.stdout):
+    """Reasons the agent's PR body must not be opened as a PR, as a list of strings.
+
+    The prompt tells the agent which issues it may close, but a prompt is a request, not
+    a control: PROCEED.md goes to `gh pr create` under the App token, and a closing
+    keyword in it closes a real issue on merge. These are the checks a write-token job
+    can make from artifacts a non-agent job produced.
+
+    `closes: false` is the one that matters most. An issue this workflow filed is never
+    re-filed -- `new-ids` dedups against closed issues as well as open ones -- so closing
+    one whose remainder is still live removes that advisory from the pipeline for good.
+    """
+    errors = []
+    open_numbers = {i['number'] for i in issues}
+    closes = [int(n) for n in dict.fromkeys(CLOSING_REF.findall(_lf(pr_body)))]
+    partial = sorted(partial_refs(pr_body))
+
+    entries = {}
+    for key in ('actionable', 'waiting'):
+        for entry in (backlog_json or {}).get(key) or []:
+            entries[entry['number']] = (key, entry)
+
+    for number in closes:
+        if number not in open_numbers:
+            errors.append(f'the body closes #{number}, which is not an open cve issue. '
+                          f'A closing keyword here closes it on merge.')
+            continue
+        key, entry = entries.get(number, (None, None))
+        if key == 'actionable' and entry.get('closes') is False:
+            left = ', '.join(entry.get('unfixed', []) + entry.get('nonos', [])) or 'a remainder'
+            errors.append(f'the body closes #{number}, but the backlog says closes=false: '
+                          f'{left} survives this fix. Closing it buries that advisory -- '
+                          f'reference it as a bare #{number} under "Still open after this".')
+        elif key == 'waiting':
+            annotate(out, 'warning',
+                     f'The body closes #{number}, which the backlog lists as waiting on the '
+                     f'Ubuntu archive. That is only right if this PR accepts the risk (a '
+                     f'scoped .trivyignore.yaml entry); a human must confirm it on review.')
+
+    for number in partial:
+        if number not in open_numbers:
+            errors.append(f'"Still open after this" names #{number}, which is not an open '
+                          f'cve issue. That list is read as coverage, so a wrong number '
+                          f'can mark an unrelated PR superseded.')
+        elif number in closes:
+            errors.append(f'#{number} is both closed and listed under "Still open after '
+                          f'this". It cannot be both.')
+
+    for e in errors:
+        annotate(out, 'error', e[0].upper() + e[1:])
+    if not errors:
+        annotate(out, 'notice',
+                 f'PR body check passed: closes {closes or "nothing"}, '
+                 f'leaves {partial or "nothing"} open')
+    return errors
 
 
 def issue_package(title):
@@ -394,13 +507,20 @@ def issue_package(title):
 
 
 def closed_advisories(pr_body, issues, out):
-    """{advisory ID: package} for each open cve issue the PR body closes, in closing order."""
+    """{advisory ID: package} for each open cve issue the PR body addresses, in order.
+
+    Issues fixed only in part count too. They carry no `Closes` line -- that is the whole
+    point of them -- but the advisories are still what this PR did, and the title is what
+    release notes and `git log --grep CVE-` read.
+    """
     by_number = {i['number']: i for i in issues}
     advisories = {}
-    for number in dict.fromkeys(int(n) for n in CLOSING_REF.findall(pr_body)):
+    addressed = list(dict.fromkeys(int(n) for n in CLOSING_REF.findall(_lf(pr_body))))
+    addressed += sorted(n for n in partial_refs(pr_body) if n not in addressed)
+    for number in addressed:
         closed = by_number.get(number)
         if closed is None:
-            annotate(out, 'warning', f'The PR body closes #{number}, which is not an open cve issue')
+            annotate(out, 'warning', f'The PR body addresses #{number}, which is not an open cve issue')
             continue
         m = ADVISORY_ID.search(closed['title'])
         if not m:
@@ -495,6 +615,11 @@ def main(argv=None):
                    help='open cve issues: [{number, ...}]; already-closed ones are not '
                         'counted as work an older PR still carries')
     p.add_argument('--out', required=True, help='written with the PR numbers, one per line')
+    p = commands.add_parser('check-pr-body', help="refuse the agent's PR body if it closes "
+                                                   'an issue it must not')
+    p.add_argument('--pr-body', required=True)
+    p.add_argument('--backlog-json', help='backlog.json; omitted if the probe did not run')
+    p.add_argument('--issues-json', required=True, help='open cve issues: [{number, ...}]')
     p = commands.add_parser('names', help='exit 0 if --text names --id as a whole ID')
     p.add_argument('--id', required=True, dest='advisory_id')
     p.add_argument('--text', required=True)
@@ -507,6 +632,19 @@ def main(argv=None):
 
     if args.command == 'names':
         return 0 if mentions(args.text, args.advisory_id) else 1
+    if args.command == 'check-pr-body':
+        with open(args.pr_body) as f:
+            body = f.read()
+        with open(args.issues_json) as f:
+            issues = json.load(f)
+        backlog_json = None
+        if args.backlog_json and os.path.exists(args.backlog_json):
+            with open(args.backlog_json) as f:
+                backlog_json = json.load(f)
+        else:
+            annotate(sys.stdout, 'warning',
+                     'No backlog.json: the closes=false rule cannot be checked this run')
+        return 1 if check_pr_body(body, backlog_json, issues, sys.stdout) else 0
     if args.command == 'supersedes':
         with open(args.new_body) as f:
             new_body = f.read()

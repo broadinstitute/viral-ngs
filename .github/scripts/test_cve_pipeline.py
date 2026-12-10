@@ -403,6 +403,26 @@ class BacklogTest(unittest.TestCase):
         self.assertEqual(b['waiting'][0]['packages'],
                          [{'name': 'libok2', 'fixed': ['1:1.1~rc1+dfsg-2ubuntu0.1']}])
 
+    def test_a_medium_finding_does_not_hold_an_issue_in_waiting(self):
+        # trivy-results.json is generated wider than the gate (it includes MEDIUM, and
+        # unfixed findings) so downstream readers see the fuller picture. A MEDIUM never
+        # fails CI, so it must not force `closes` false and keep an issue open for ever.
+        scan = os_scan(os_finding('CVE-2026-7001', 'libfoo1', '1.0', '1.0-1ubuntu0.1'),
+                       dict(os_finding('CVE-2026-7001', 'libmed1', '2.0', '',
+                                       severity='MEDIUM'), FixedVersion=''))
+        b, _ = self.backlog([cve_issue(1180, '[CVE-2026-7001] libfoo1: bug')], scan,
+                            {('libfoo1', '1.0-1ubuntu0.1'): '1.0-1ubuntu0.1'})
+        self.assertEqual(b['actionable'][0]['unfixed'], [])
+        self.assertIs(b['actionable'][0]['closes'], True)
+
+    def test_an_issue_with_only_medium_findings_is_not_classified(self):
+        # Nothing to do: the gate ignores it, so a rebuild cannot be justified by it.
+        scan = os_scan(os_finding('CVE-2026-7002', 'libmed1', '1.0', '1.0-1ubuntu0.1',
+                                  severity='MEDIUM'))
+        b, log = self.backlog([cve_issue(1181, '[CVE-2026-7002] libmed1: bug')], scan)
+        self.assertEqual((b['waiting'], b['actionable']), ([], []))
+        self.assertIn('below HIGH/CRITICAL', log)
+
     def test_one_unreadable_version_makes_the_whole_package_unparseable(self):
         # "1.1, unknown" used to reduce to ["1.1"], so a candidate satisfying 1.1 made the
         # package look fully checked -- promoted, and closable, on a version nobody read.
@@ -562,10 +582,28 @@ def fix_pr(number, closes, branch=None):
 
 class SupersededPrsTest(unittest.TestCase):
     def superseded(self, new_number, closes, open_prs, open_issues=None):
-        out = io.StringIO()
         body = ''.join(f'Closes #{n}\n' for n in closes)
+        return self.superseded_body(new_number, body, open_prs, open_issues)
+
+    def superseded_body(self, new_number, body, open_prs, open_issues=None):
+        out = io.StringIO()
         return (cp.superseded_prs(new_number, body, open_prs, out, open_issues=open_issues),
                 out.getvalue())
+
+    def test_a_crlf_body_keeps_its_partial_coverage(self):
+        # GitHub stores a body edited in the browser as CRLF. Losing the partial section
+        # there silently under-reads the old PR's coverage, which is the unsafe direction.
+        old = fix_pr(500, [1])
+        old['body'] += '\n## Still open after this\n\n#2 — conda copy\n'
+        old['body'] = old['body'].replace('\n', '\r\n')
+        got, _ = self.superseded(600, [1], [old])
+        self.assertEqual(got, [])
+
+    def test_a_bare_ref_under_the_closes_heading_is_not_a_closure(self):
+        # `\s+` spanned the newline, so "## Closes\n\n#12" parsed as "Closes #12" -- the
+        # exact shape of a PR that fixes an issue in part and leaves it open.
+        self.assertEqual(cp.CLOSING_REF.findall('## Closes\n\n#12\n'), [])
+        self.assertEqual(cp.CLOSING_REF.findall('## Closes\n\nCloses #12\n'), ['12'])
 
     def test_a_pr_holding_a_partial_fix_is_not_superseded_without_it(self):
         # #2's Ubuntu half is fixed in the old PR and nowhere else. Marking it superseded
@@ -576,12 +614,25 @@ class SupersededPrsTest(unittest.TestCase):
         self.assertEqual(got, [])
         self.assertIn('[2]', log)
 
-    def test_a_partial_fix_the_new_pr_also_carries_is_superseded(self):
+    def test_a_partial_fix_is_retired_only_by_a_full_closure(self):
+        # Both PRs fix #2 in part, and the issue number does not say which part: one may
+        # hold the conda fix and the other the Ubuntu one. Only finishing the job retires
+        # the older PR.
         old = fix_pr(500, [1])
         old['body'] += '\n## Still open after this\n\n#2 — conda copy of libssl\n'
-        new_body = 'Closes #1\n\n## Still open after this\n\n#2 — conda copy of libssl\n'
+        both_partial = 'Closes #1\n\n## Still open after this\n\n#2 — conda copy of libssl\n'
         out = io.StringIO()
-        self.assertEqual(cp.superseded_prs(600, new_body, [old], out), [500])
+        self.assertEqual(cp.superseded_prs(600, both_partial, [old], out), [])
+        self.assertEqual(cp.superseded_prs(600, 'Closes #1\nCloses #2\n', [old], io.StringIO()),
+                         [500])
+
+    def test_a_closure_is_never_retired_by_a_mere_partial(self):
+        # The mirror image: the old PR closes #5 outright, the new one only part-fixes it.
+        # Marking it superseded tells a maintainer to discard the complete fix.
+        new_body = 'Closes #9\n\n## Still open after this\n\n#5 — not touched\n'
+        got, log = self.superseded_body(600, new_body, [fix_pr(500, [5])])
+        self.assertEqual(got, [])
+        self.assertIn('[5]', log)
 
     def test_a_partial_reference_outside_that_section_is_not_coverage(self):
         # "Not assessed" lists issues the PR did NOT touch. Counting those as coverage
@@ -656,6 +707,65 @@ class SupersededPrsTest(unittest.TestCase):
     def test_several_prs_are_judged_independently(self):
         got, _ = self.superseded(700, [1, 2], [fix_pr(500, [1]), fix_pr(600, [1, 9])])
         self.assertEqual(got, [500])
+
+
+class CheckPrBodyTest(unittest.TestCase):
+    """The write-token job's last look at what the agent wrote. A prompt instruction is a
+    request; this is the control."""
+
+    ISSUES = [{'number': 10}, {'number': 11}, {'number': 12}]
+
+    def check(self, body, backlog_json=None):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {'GITHUB_ACTIONS': 'true'}):
+            errors = cp.check_pr_body(body, backlog_json, self.ISSUES, out)
+        return errors, out.getvalue()
+
+    def backlog_with(self, number, closes, unfixed=(), nonos=()):
+        return {'actionable': [{'number': number, 'closes': closes,
+                                'unfixed': list(unfixed), 'nonos': list(nonos)}],
+                'waiting': []}
+
+    def test_closing_an_issue_the_backlog_says_to_keep_open_is_refused(self):
+        errors, log = self.check('Closes #10\n',
+                                 self.backlog_with(10, False, nonos=['openssl']))
+        self.assertEqual(len(errors), 1)
+        self.assertIn('openssl', errors[0])
+        self.assertIn('::error::', log)
+
+    def test_closing_an_issue_the_backlog_clears_is_allowed(self):
+        errors, _ = self.check('Closes #10\n', self.backlog_with(10, True))
+        self.assertEqual(errors, [])
+
+    def test_closing_something_that_is_not_an_open_cve_issue_is_refused(self):
+        # The `fixes #1192` case: a closing keyword in prose closes a real issue on merge.
+        errors, _ = self.check('Closes #10\n\nWe did not fix #1192; fixes #1192 later.\n')
+        self.assertEqual(len(errors), 1)
+        self.assertIn('#1192', errors[0])
+
+    def test_a_partial_reference_to_an_unrelated_number_is_refused(self):
+        # "Still open after this" is read as coverage, so a wrong number there can get an
+        # unrelated PR labelled superseded.
+        errors, _ = self.check('Closes #10\n\n## Still open after this\n\n#999 — x\n')
+        self.assertEqual(len(errors), 1)
+        self.assertIn('#999', errors[0])
+
+    def test_an_issue_cannot_be_both_closed_and_left_open(self):
+        errors, _ = self.check('Closes #10\n\n## Still open after this\n\n#10 — x\n')
+        self.assertEqual(len(errors), 1)
+        self.assertIn('cannot be both', errors[0])
+
+    def test_closing_a_waiting_issue_warns_but_does_not_refuse(self):
+        # Legitimate via a scoped .trivyignore.yaml entry, which a human reviews.
+        backlog_json = {'actionable': [], 'waiting': [{'number': 11}]}
+        errors, log = self.check('Closes #11\n', backlog_json)
+        self.assertEqual(errors, [])
+        self.assertIn('::warning::', log)
+
+    def test_a_clean_body_passes_with_no_backlog_at_all(self):
+        errors, log = self.check('Closes #10\nCloses #11\n')
+        self.assertEqual(errors, [])
+        self.assertIn('::notice::', log)
 
 
 class CliTest(unittest.TestCase):

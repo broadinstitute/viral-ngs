@@ -764,7 +764,8 @@ jobs:
           jq -r '.waiting[]
             | [.number,
                ([.packages[] | "`\(.name)` ≥ \(.fixed | join(" or "))"] | join(", ")),
-               ([(.unfixed + .unparseable)[] | "`\(.)`"] | join(", ")),
+               ([.unfixed[] | "`\(.)`"] | join(", ")),
+               ([.unparseable[] | "`\(.)`"] | join(", ")),
                ([.nonos[] | "`\(.)`"] | join(", "))]
             | map(if . == "" then "-" else . end)
             | @tsv' cve-backlog/backlog.json > waiting.tsv
@@ -773,10 +774,11 @@ jobs:
           # findings have no published fix has an empty `packages` column, so without
           # the placeholder that list would land in `packages` and the "no usable fix"
           # paragraph -- the only thing worth saying about it -- would be dropped.
-          while IFS=$'\t' read -r number packages blocked conda; do
+          while IFS=$'\t' read -r number packages blocked unchecked conda; do
             [ -n "$number" ] || continue
             [ "$packages" = "-" ] && packages=""
             [ "$blocked" = "-" ] && blocked=""
+            [ "$unchecked" = "-" ] && unchecked=""
             [ "$conda" = "-" ] && conda=""
             if labelled "$number"; then
               continue    # already marked; say nothing
@@ -787,14 +789,24 @@ jobs:
             # Only promise a PR when one can actually come. With no package left to
             # publish, no rebuild will ever change anything here.
             note=""
-            [ -n "$blocked" ] && note="Ubuntu offers no usable fix for $blocked."$'\n\n'
+            [ -n "$blocked" ] && note="Ubuntu has published no fix for $blocked."$'\n\n'
+            # `unparseable` blocks promotion for as long as it is there, so an issue
+            # carrying one must not be told a PR is coming "on the day every affected
+            # package is published". It will not come until a human looks.
+            cannot=""
+            [ -n "$unchecked" ] && cannot="We could not check $unchecked: the name or"$'\n'
+            [ -n "$unchecked" ] && cannot="${cannot}version Trivy reports is not in Debian's format, so the probe was never"$'\n'
+            [ -n "$unchecked" ] && cannot="${cannot}asked and no rebuild will be proposed until someone looks."$'\n\n'
             # The mixed case: the advisory also hits a conda copy of the same library. A
             # refetch cannot update it, but a requirements pin can, so this is a separate
             # piece of work and not a reason the issue is stuck.
             also=""
             [ -n "$conda" ] && also="A conda/pip copy is affected too ($conda). A refetch"$'\n'
             [ -n "$conda" ] && also="${also}cannot update that; it needs a version floor in \`docker/requirements/\`."$'\n\n'
-            if [ -n "$packages" ]; then
+            if [ -n "$unchecked" ]; then
+              outlook="The scheduled scan re-checks every day, but this issue needs a human"$'\n'
+              outlook="${outlook}first — see above."
+            elif [ -n "$packages" ]; then
               outlook="The scheduled scan re-checks every day and will open a fix PR (bumping"$'\n'
               outlook="${outlook}\`ARG REBUILD_EPOCH\`) on the day every affected package is published."
             elif [ -n "$conda" ]; then
@@ -814,7 +826,7 @@ jobs:
           package. Today's scan asked \`apt-cache policy\` inside the image the baseimage
           builds \`FROM\`.
 
-          ${needs}${note}${also}${outlook}
+          ${needs}${note}${cannot}${also}${outlook}
 
           Meanwhile the auto-fix agent goes on fixing whatever else it can. This issue is
           simply not one of them yet, and it does not hold the others up.
@@ -853,8 +865,9 @@ jobs:
   #
   # A run's PR does not always subsume the last -- the agent opens its PR even when its
   # set is smaller, so two open auto-fix PRs are legitimate. After opening, the workflow
-  # compares `Closes` lines and labels `superseded` only the PRs this one provably
-  # replaces, with a comment saying why. Humans close them.
+  # compares coverage -- `Closes` lines plus "Still open after this" entries -- and
+  # labels `superseded` only the PRs this one provably replaces, with a comment saying
+  # why. Humans close them.
   # ============================================================================
   cve-fix-pr:
     # After file-issues, so this run's new issues are among the open ones. triage and
@@ -1061,7 +1074,7 @@ jobs:
             }
           prompt: |
             You are assessing whether all currently-open container-vulnerability
-            issues in broadinstitute/viral-ngs can be closed by a single clean PR. You
+            issues in broadinstitute/viral-ngs can be addressed by a single clean PR. You
             fix as many as you confidently can and hand the rest back in writing; see
             "How much to fix" below.
 
@@ -1229,8 +1242,8 @@ jobs:
 
             An `actionable` issue may still carry a remainder a rebuild cannot clear
             (`unfixed`, or `nonos` for a conda copy of the same library). That does not
-            make the bump wrong — do it, and fix the conda side separately with shape (a)
-            if you can. It does mean the issue's `closes` is `false`, so your PR must not
+            make the bump wrong — do it, and fix the conda side in the same PR with shape
+            (a) if you can (there is only one PR per run). It does mean the issue's `closes` is `false`, so your PR must not
             close it.
 
             Change that ARG's value and nothing else in the file. In particular do not
@@ -1254,7 +1267,9 @@ jobs:
 
             - Go through the open `cve` issues one at a time. For each, ask only whether
               *that* issue has a fix meeting the confidence bar above.
-            - Everything that passes goes into one PR, with a `Closes` line each.
+            - Everything that passes goes into one PR, with a `Closes` line each —
+              except an issue whose `closes` is false, which gets a bare `#<N>`; see
+              "Closing an issue is final".
             - Everything that does not goes under "Not assessed" in PROCEED.md, one line
               each saying why. That list is how a human learns what still needs them, and
               it is expected to be non-empty on most days.
@@ -1270,12 +1285,13 @@ jobs:
             None of these is a reason to skip the *others*. Each is a line in "Not
             assessed", nothing more:
 
-            - **It is listed under `waiting` in `backlog.json`.** Every finding on it is
-              an Ubuntu package the archive has not published a fix for. A requirements
+            - **It is listed under `waiting` in `backlog.json`.** Its Ubuntu findings
+              name a package the archive has not published a fix for. A requirements
               pin cannot fix an os-package and a rebuild would refetch the same vulnerable
               version, so there is nothing to propose. It will appear under `actionable`
-              on the day Ubuntu publishes. (`waiting` and `actionable` are disjoint — an
-              issue is in at most one.) If it also carries `nonos` packages, the conda
+              on the day Ubuntu publishes — unless its `unparseable` list is non-empty,
+              which blocks until a human looks. (`waiting` and `actionable` are disjoint
+              — an issue is in at most one.) If it also carries `nonos` packages, the conda
               side may still be fixable today by shape (a) or (b): fix that half, and do
               not close the issue.
             - **It is `waiting` with no `packages` at all** — every finding on it is in
@@ -1316,8 +1332,10 @@ jobs:
             ## In-flight auto-fix PRs: supersede, do not coexist
 
             `.cve-fix-context/open-fix-prs.json` lists any unmerged auto-fix PRs from
-            prior runs, each with its `body`. Read the `Closes #<N>` lines to see which
-            issues each one claims.
+            prior runs, each with its `body` and a `checks` field. Read its `Closes #<N>`
+            lines *and* its "Still open after this" entries to see which issues it
+            claims: a PR can fix an issue in part without closing it, and that half-fix
+            lives nowhere else.
 
             **An unmerged PR has fixed nothing.** Its changes are not in `main`, so the
             CVEs it names are still live in the image and still yours to fix. Do not treat
@@ -1373,14 +1391,17 @@ jobs:
             therefore not a cosmetic error — it is a CVE nobody will ever be told about
             again, plus a red X on every unrelated PR.
 
-            So, for an issue listed in `backlog.json`: **write `Closes #<N>` only when its
-            `closes` field is `true`.** When it is `false`, the issue has a remainder your
+            So, for an issue listed under `actionable` in `backlog.json`: **write
+            `Closes #<N>` only when its `closes` field is `true`.** (A `waiting` entry has
+            no `closes` field; you are not fixing those today, so the question does not
+            arise unless you are accepting the risk with shape (c).) When it is `false`, the issue has a remainder your
             fix cannot clear (`unfixed` — Ubuntu has published nothing; or `nonos` — a
             conda/pip copy a rebuild does not touch). Fix the Ubuntu half anyway, reference
             the issue as a bare `#<N>`, and list it under "Still open after this". The next
             scan reclassifies it on what is left, and the day the remainder becomes fixable
-            it returns as `actionable` and gets its own PR. That only works if the issue is
-            still open.
+            it returns to the agent's attention — as `actionable` if the remainder was
+            `unfixed` and Ubuntu has since published, or as an ordinary conda fix if it
+            was `nonos`. Either way that only works if the issue is still open.
 
             An issue that is in **neither** list has no `closes` field, because the file
             has nothing to say about it — it has no Ubuntu finding at all. That is not a
@@ -1667,6 +1688,17 @@ jobs:
           name: cve-fix-proposal
           path: ${{ runner.temp }}/proposal
 
+      # The backlog, to check the agent's PR body against. It comes from `backlog`, a job
+      # that runs no agent, so it is evidence the agent could not have written. Soft: an
+      # older run's proposal replayed after the artifact expired should not wedge the job,
+      # and the check says so loudly when it is missing.
+      - name: Download the cve issue backlog
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: cve-backlog
+          path: ${{ runner.temp }}/backlog
+
       - name: Install gitleaks
         uses: gacts/gitleaks@4fd785dcdaf557fda64e05b0ae033b8f7d82fb81  # v1.3.3
         with:
@@ -1762,6 +1794,33 @@ jobs:
             --issues-json "$RUNNER_TEMP/open-issues.json" \
             --out "$RUNNER_TEMP/pr-title.txt"
 
+      # The agent's PROCEED.md becomes the PR body verbatim, under the App token, and a
+      # closing keyword in it closes a real issue on merge. The prompt tells the agent
+      # which issues it may close; this is where that stops being an instruction and
+      # becomes a control. It refuses a body that closes an issue the backlog marked
+      # `closes: false` (a remainder survives the fix, and `new-ids` dedups against closed
+      # issues, so closing it buries that advisory for good), one that closes anything
+      # that is not an open `cve` issue, or one whose "Still open after this" list -- read
+      # as coverage when marking other PRs superseded -- names an issue that does not
+      # exist.
+      - name: Check the PR body before it becomes a PR
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          gh issue list --repo "$GITHUB_REPOSITORY" --label cve --state open \
+            --limit 1000 --json number > "$RUNNER_TEMP/open-cve-issues.json"
+          # A truncated list would read a real issue as "not an open cve issue" and refuse
+          # a legitimate PR, so fail loudly rather than on a half-read list.
+          if [ "$(jq 'length' "$RUNNER_TEMP/open-cve-issues.json")" -ge 1000 ]; then
+            echo "::error::More than 1000 open cve issues; cannot check the PR body"
+            exit 1
+          fi
+          python3 .github/scripts/cve_pipeline.py check-pr-body \
+            --pr-body "$RUNNER_TEMP/proposal/PROCEED.md" \
+            --backlog-json "$RUNNER_TEMP/backlog/backlog.json" \
+            --issues-json "$RUNNER_TEMP/open-cve-issues.json"
+
       - name: Open auto-fix PR
         id: open-pr
         env:
@@ -1832,11 +1891,19 @@ jobs:
           # work, so it must not count as ground the older PR covers and this one misses.
           # Without this one hand-closed issue pins an obsolete PR open for good.
           gh issue list --repo "$GITHUB_REPOSITORY" --label cve --state open \
-            --limit 200 --json number > "$RUNNER_TEMP/open-cve-issues.json"
+            --limit 1000 --json number > "$RUNNER_TEMP/open-cve-issues.json"
+          # A truncated list reads as "those issues are closed", which discounts them from
+          # the older PR's coverage and marks it superseded on a false premise. Skip the
+          # discounting entirely rather than get it wrong.
+          open_issues=(--open-issues-json "$RUNNER_TEMP/open-cve-issues.json")
+          if [ "$(jq 'length' "$RUNNER_TEMP/open-cve-issues.json")" -ge 1000 ]; then
+            echo "::warning::More than 1000 open cve issues; not discounting closed ones"
+            jq -n '[]' > "$RUNNER_TEMP/open-cve-issues.json"
+          fi
           python3 .github/scripts/cve_pipeline.py supersedes \
             --new-pr "$NEW_PR" --new-body "$RUNNER_TEMP/proposal/PROCEED.md" \
             --open-prs-json "$RUNNER_TEMP/open-fix-prs.json" \
-            --open-issues-json "$RUNNER_TEMP/open-cve-issues.json" \
+            "${open_issues[@]}" \
             --out "$RUNNER_TEMP/superseded.txt"
           while read -r old; do
             [ -n "$old" ] || continue
@@ -1850,17 +1917,16 @@ jobs:
             # failed comment after a successful label would leave the PR marked obsolete
             # with no explanation and no retry, forever.
             gh pr comment "$old" --repo "$GITHUB_REPOSITORY" </dev/null --body "$(cat <<COMMENT
-          Superseded by #${NEW_PR}, which fixes everything this PR does and whatever else
-          today's scan found a fix for.
+          Superseded by #${NEW_PR}, which closes every issue this PR covers — both the
+          ones it closes and any it fixes only in part.
 
           Nothing here has landed, so there is nothing to salvage: the newer PR starts
-          from \`main\` and closes the same issues. If it carries a \`REBUILD_EPOCH\` bump,
-          its build refetches from the Ubuntu archive wholesale, which is strictly more
-          than this one would have done.
+          from \`main\`. If it carries a \`REBUILD_EPOCH\` bump, its build refetches from the
+          Ubuntu archive wholesale, which is strictly more than this one would have done.
 
-          Re-running this PR's checks will not help. \`docker.yml\` caches per branch, so
-          it would rebuild from its own cache and refetch nothing — only a new epoch value
-          forces a refetch, and #${NEW_PR} has one.
+          If this PR's checks are red, re-running them will not help. \`docker.yml\` caches
+          per branch, so it would rebuild from its own cache and refetch nothing — only a
+          new epoch value forces a refetch.
 
           Closing is your call; the pipeline does not close PRs.
 
