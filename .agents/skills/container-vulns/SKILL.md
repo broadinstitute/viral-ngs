@@ -114,7 +114,7 @@ are the proof the refetch actually cleared the CVE**. Nothing reaches quay witho
 2. Whether the CVE applies (e.g., log4j 1.x is NOT vulnerable to Log4Shell)
 3. Whether the desired version resolves on ARM64 before pushing
 
-**Go binaries**: Some conda packages bundle compiled Go binaries (e.g., mafft's `dash_client`, google-cloud-sdk's `gcloud-crc32c`). If the binary is unused, delete it in the Dockerfile. Delete from **both** the installed location and `/opt/conda/pkgs/*/` (conda package cache) -- Trivy scans the full filesystem.
+**Go binaries**: Some conda packages bundle compiled Go binaries (e.g., mafft's `dash_client`, google-cloud-sdk's `gcloud-crc32c`). If the binary is unused, delete it in the Dockerfile. Delete from **both** the installed location and `/opt/conda/pkgs/*/` (conda package cache) -- Trivy scans the full filesystem. `gcloud storage` still needs a fast CRC32C for sliced and composite-object downloads; `Dockerfile.baseimage` provides it by linking conda's `google-crc32c` C extension into gcloud's `lib/third_party`, so don't reinstall `gcloud-crc32c` to fix those downloads.
 
 **Vendored copies**: Packages like google-cloud-sdk and setuptools bundle their own copies of Python libraries that may be older than what's in the conda environment. Trivy flags these vendored copies separately. Options: delete the vendored directory (if not needed at runtime), or accept the risk in `.trivyignore.yaml` with justification. Prefer an ignore entry over deleting an embedded SBOM: the SBOM usually describes several vendored packages, so deleting it to silence one mis-mapped CVE hides real future findings in the rest.
 
