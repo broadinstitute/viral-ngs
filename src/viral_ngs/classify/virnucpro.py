@@ -5,7 +5,6 @@ import logging
 import os
 import re
 import shutil
-import tempfile
 
 import pandas as pd
 import pysam
@@ -237,9 +236,7 @@ def classify_reads_by_contig(
     if work_dir:
         file.mkdir_p(work_dir)
 
-    with tempfile.TemporaryDirectory(
-        prefix="virnucpro_reads_", dir=work_dir
-    ) as tmp_dir:
+    with file.tmp_dir(prefix="virnucpro_reads_", dir=work_dir) as tmp_dir:
         (
             normalized_alignments,
             n_alignments,
