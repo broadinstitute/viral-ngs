@@ -1623,6 +1623,26 @@ def parser_genomad(parser=argparse.ArgumentParser()):
         type=int,
         help='Split the MMseqs2 marker search to reduce memory usage.'
     )
+    # geNomad names every output after the input file. These let a caller name
+    # the files instead, so a workflow does not have to reproduce that rule.
+    parser.add_argument('--outVirusSummary', dest='out_virus_summary', default=None,
+                        help='Also write the virus summary table to this path.')
+    parser.add_argument('--outPlasmidSummary', dest='out_plasmid_summary', default=None,
+                        help='Also write the plasmid summary table to this path.')
+    parser.add_argument('--outVirusGenes', dest='out_virus_genes', default=None,
+                        help='Also write the virus gene table to this path.')
+    parser.add_argument('--outPlasmidGenes', dest='out_plasmid_genes', default=None,
+                        help='Also write the plasmid gene table to this path.')
+    parser.add_argument('--outVirusFasta', dest='out_virus_fasta', default=None,
+                        help='Also write the virus nucleotide FASTA to this path.')
+    parser.add_argument('--outPlasmidFasta', dest='out_plasmid_fasta', default=None,
+                        help='Also write the plasmid nucleotide FASTA to this path.')
+    parser.add_argument('--outVirusProteins', dest='out_virus_proteins', default=None,
+                        help='Also write the virus protein FASTA to this path.')
+    parser.add_argument('--outPlasmidProteins', dest='out_plasmid_proteins', default=None,
+                        help='Also write the plasmid protein FASTA to this path.')
+    parser.add_argument('--outSummaryJson', dest='out_summary_json', default=None,
+                        help='Also write the summary execution-info JSON to this path.')
     cmd.common_args(parser, (('threads', None), ('loglevel', None), ('version', None), ('tmp_dir', None)))
     cmd.attach_main(parser, main_genomad, split_args=True)
     return parser
@@ -1630,6 +1650,11 @@ def main_genomad(in_fasta, database, out_dir, cleanup=False, restart=False,
                  filter_preset=None, enable_score_calibration=False,
                  composition=None, min_score=None, max_fdr=None,
                  min_number_genes=None, max_uscg=None, splits=None,
+                 out_virus_summary=None, out_plasmid_summary=None,
+                 out_virus_genes=None, out_plasmid_genes=None,
+                 out_virus_fasta=None, out_plasmid_fasta=None,
+                 out_virus_proteins=None, out_plasmid_proteins=None,
+                 out_summary_json=None,
                  threads=None):
     '''
         Classify viral and plasmid sequences using geNomad
@@ -1650,6 +1675,15 @@ def main_genomad(in_fasta, database, out_dir, cleanup=False, restart=False,
         min_number_genes=min_number_genes,
         max_uscg=max_uscg,
         splits=splits,
+        out_virus_summary=out_virus_summary,
+        out_plasmid_summary=out_plasmid_summary,
+        out_virus_genes=out_virus_genes,
+        out_plasmid_genes=out_plasmid_genes,
+        out_virus_fasta=out_virus_fasta,
+        out_plasmid_fasta=out_plasmid_fasta,
+        out_virus_proteins=out_virus_proteins,
+        out_plasmid_proteins=out_plasmid_proteins,
+        out_summary_json=out_summary_json,
     )
 __commands__.append(('genomad', parser_genomad))
 

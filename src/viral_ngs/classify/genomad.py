@@ -275,11 +275,44 @@ class Genomad(core.Tool):
         with open(json_path, 'wt') as outf:
             outf.write(json.dumps(execution_info, indent=4) + '\n')
 
+    def _copy_requested_outputs(self, paths, requested):
+        '''Copy summary files to the caller-chosen paths they asked for.
+
+        Args:
+          paths: The summary_paths() dict for this run.
+          requested: Dict of logical output name to destination path, where a
+            destination of None means the caller did not ask for that file.
+
+        Raises:
+          FileNotFoundError: If a requested file was not produced.
+        '''
+        for key, dest in requested.items():
+            if dest is None:
+                continue
+            src = paths[key]
+            if not os.path.isfile(src):
+                raise FileNotFoundError(
+                    f"geNomad did not produce the expected {key} output at {src}, "
+                    f"so it cannot be copied to {dest}")
+            src_abs = os.path.abspath(src)
+            dest_abs = os.path.abspath(dest)
+            if src_abs == dest_abs:
+                continue
+            dest_dir = os.path.dirname(dest_abs)
+            if dest_dir:
+                file.mkdir_p(dest_dir)
+            shutil.copyfile(src_abs, dest_abs)
+
     def end_to_end(self, in_fasta, db_path, out_dir, num_threads=None,
                    cleanup=False, restart=False, filter_preset=None,
                    enable_score_calibration=False, composition=None,
                    min_score=None, max_fdr=None, min_number_genes=None,
-                   max_uscg=None, splits=None):
+                   max_uscg=None, splits=None,
+                   out_virus_summary=None, out_plasmid_summary=None,
+                   out_virus_genes=None, out_plasmid_genes=None,
+                   out_virus_fasta=None, out_plasmid_fasta=None,
+                   out_virus_proteins=None, out_plasmid_proteins=None,
+                   out_summary_json=None):
         '''Run geNomad end-to-end pipeline on input FASTA.
 
         Args:
@@ -297,6 +330,15 @@ class Genomad(core.Tool):
           min_number_genes: Minimum number of genes required for classification.
           max_uscg: Maximum allowed universal single copy genes.
           splits: Split data for MMseqs2 marker search to reduce memory usage.
+          out_virus_summary: Copy the virus summary table here (optional).
+          out_plasmid_summary: Copy the plasmid summary table here (optional).
+          out_virus_genes: Copy the virus gene table here (optional).
+          out_plasmid_genes: Copy the plasmid gene table here (optional).
+          out_virus_fasta: Copy the virus nucleotide FASTA here (optional).
+          out_plasmid_fasta: Copy the plasmid nucleotide FASTA here (optional).
+          out_virus_proteins: Copy the virus protein FASTA here (optional).
+          out_plasmid_proteins: Copy the plasmid protein FASTA here (optional).
+          out_summary_json: Copy the summary execution-info JSON here (optional).
 
         Raises:
           FileNotFoundError: If input FASTA does not exist.
@@ -339,37 +381,53 @@ class Genomad(core.Tool):
                     max_uscg=max_uscg,
                 ),
             )
-            return
+        else:
+            # Build options
+            opts = {}
+            if num_threads is not None:
+                opts['--threads'] = misc.sanitize_thread_count(num_threads)
+            if cleanup:
+                opts['--cleanup'] = None
+            if restart:
+                opts['--restart'] = None
+            if filter_preset == 'conservative':
+                opts['--conservative'] = None
+            elif filter_preset == 'relaxed':
+                opts['--relaxed'] = None
+            if enable_score_calibration:
+                opts['--enable-score-calibration'] = None
+            if composition is not None:
+                opts['--composition'] = composition
+            if min_score is not None:
+                opts['--min-score'] = min_score
+            if max_fdr is not None:
+                opts['--max-fdr'] = max_fdr
+            if min_number_genes is not None:
+                opts['--min-number-genes'] = min_number_genes
+            if max_uscg is not None:
+                opts['--max-uscg'] = max_uscg
+            if splits is not None:
+                opts['--splits'] = splits
 
-        # Build options
-        opts = {}
-        if num_threads is not None:
-            opts['--threads'] = misc.sanitize_thread_count(num_threads)
-        if cleanup:
-            opts['--cleanup'] = None
-        if restart:
-            opts['--restart'] = None
-        if filter_preset == 'conservative':
-            opts['--conservative'] = None
-        elif filter_preset == 'relaxed':
-            opts['--relaxed'] = None
-        if enable_score_calibration:
-            opts['--enable-score-calibration'] = None
-        if composition is not None:
-            opts['--composition'] = composition
-        if min_score is not None:
-            opts['--min-score'] = min_score
-        if max_fdr is not None:
-            opts['--max-fdr'] = max_fdr
-        if min_number_genes is not None:
-            opts['--min-number-genes'] = min_number_genes
-        if max_uscg is not None:
-            opts['--max-uscg'] = max_uscg
-        if splits is not None:
-            opts['--splits'] = splits
+            # Execute geNomad with correct argument order: end-to-end INPUT OUTPUT DATABASE
+            self.execute('genomad', ['end-to-end', in_fasta, out_dir, db_path], options=opts)
 
-        # Execute geNomad with correct argument order: end-to-end INPUT OUTPUT DATABASE
-        self.execute('genomad', ['end-to-end', in_fasta, out_dir, db_path], options=opts)
+        # One copy step for both branches, so an empty sample and a real one
+        # leave the caller exactly the same set of files.
+        self._copy_requested_outputs(
+            self.summary_paths(in_fasta, out_dir),
+            {
+                'virus_summary': out_virus_summary,
+                'plasmid_summary': out_plasmid_summary,
+                'virus_genes': out_virus_genes,
+                'plasmid_genes': out_plasmid_genes,
+                'virus_fasta': out_virus_fasta,
+                'plasmid_fasta': out_plasmid_fasta,
+                'virus_proteins': out_virus_proteins,
+                'plasmid_proteins': out_plasmid_proteins,
+                'summary_json': out_summary_json,
+            },
+        )
 
     def _validate_end_to_end_options(self, filter_preset=None, composition=None,
                                      min_score=None, max_fdr=None,
