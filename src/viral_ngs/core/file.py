@@ -17,6 +17,7 @@ import io
 import itertools
 import json
 import logging
+import lzma
 import os
 import re
 import shutil
@@ -401,6 +402,8 @@ def open_or_gzopen(fname, mode='r', **kwargs):
         return gzip.open(fname, mode=mode, **kwargs)
     elif fname.endswith('.bz2'):
         return bz2.open(fname, mode=mode, **kwargs)
+    elif fname.endswith('.xz'):
+        return lzma.open(fname, mode=mode, **kwargs)
     elif fname.endswith('.zst'):
         return zstd_open(fname, mode=mode, **kwargs)
     elif fname.endswith('.lz4'):
@@ -1011,7 +1014,7 @@ def find_broken_symlinks(rootdir, followlinks=False):
 def uncompressed_file_type(fname):
     """Return the original file extension of either a compressed or an uncompressed file."""
     base, ext = os.path.splitext(fname)
-    if ext in ('.gz', '.bz2', '.lz4', '.zst'):
+    if ext in ('.gz', '.bz2', '.xz', '.lz4', '.zst'):
         base, ext = os.path.splitext(base)
     return ext
 

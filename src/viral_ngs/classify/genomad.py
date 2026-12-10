@@ -91,10 +91,13 @@ GENOMAD_FILTER_PRESETS = {
 # core/file.py all dispatch on the file name instead, so none of them answers
 # this question.
 #
-# Deliberately not promoted to core/file.py: this is geNomad's list, not ours.
-# core.file.open_or_gzopen also handles lz4, which geNomad does not, and adding
-# lz4 here to match would silently give an .lz4 input the wrong prefix, since
-# geNomad would treat it as uncompressed and keep the second extension.
+# Kept here rather than in core/file.py for now, because this is geNomad's list
+# rather than ours: core.file.open_or_gzopen also handles lz4, which geNomad does
+# not, and matching it by adding lz4 here would silently give an .lz4 input the
+# wrong prefix, since geNomad would treat it as uncompressed and keep the second
+# extension. If a second caller ever needs content-based detection, this is worth
+# promoting to core/file.py -- just keep the format list a parameter of the
+# caller's expectations, not a single shared default.
 GENOMAD_COMPRESSION_MAGIC = (
     b'\x1f\x8b',                  # gzip
     b'\x42\x5a\x68',              # bzip2
