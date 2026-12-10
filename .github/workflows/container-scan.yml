@@ -625,42 +625,62 @@ jobs:
         run: |
           set -euo pipefail
           issues="$RUNNER_TEMP/open-cve-issues.json"
-          gh issue list --repo "$GITHUB_REPOSITORY" --label cve --state open --limit 200 \
+          gh issue list --repo "$GITHUB_REPOSITORY" --label cve --state open --limit 1000 \
             --json number,title,author,labels > "$issues"
+          # An issue past the limit is not classified at all: it never gets a
+          # `waiting-upstream` label, never becomes `actionable`, and nothing anywhere
+          # says it was dropped -- it simply stops being considered, for good. Refuse
+          # the half-read list instead. This step is `continue-on-error`, so the run
+          # carries on with no backlog rather than with a silently partial one.
+          if [ "$(jq 'length' "$issues")" -ge 1000 ]; then
+            echo "::error::More than 1000 open cve issues; refusing to classify a truncated list"
+            exit 1
+          fi
           mkdir -p cve-backlog
           python3 .github/scripts/cve_pipeline.py backlog \
             --trivy-json trivy-results.json --issues-json "$issues" \
             --waiting-pkgs-out "$RUNNER_TEMP/waiting-pkgs.txt" --out cve-backlog/backlog.json
 
-          # Package names and fixed versions were validated as Debian-shaped by `backlog`
-          # before reaching this loop.
           # Did this run actually get an answer from the archive? Without recording it,
           # a first-pass file (everything waiting, nothing probed) is indistinguishable
           # from a probed run that found nothing published -- and the labelling job would
           # tell every issue that was actionable yesterday that it is waiting again.
           probe_ok=true
           if [ -s "$RUNNER_TEMP/waiting-pkgs.txt" ]; then
-            base=$(awk 'toupper($1) == "FROM" { print $2; exit }' docker/Dockerfile.baseimage)
-            echo "::notice::Asking apt in $base whether Ubuntu has published fixes for:"
-            cat "$RUNNER_TEMP/waiting-pkgs.txt"
-            if docker run --rm -i --user root --entrypoint /bin/bash "$base" -c '
-                set -eu
-                # Error-Mode=any: without it apt-get update exits 0 when only some index
-                # fetches fail. Every candidate would then come back empty, the probe
-                # would succeed with no output, and probe_ok -- which exists to catch
-                # exactly this -- would stay true while nothing was really asked.
-                apt-get update -qq -o APT::Update::Error-Mode=any >/dev/null
-                while read -r name fixed; do
-                  candidate=$(apt-cache policy "$name" 2>/dev/null | sed -n "s/^ *Candidate: *//p")
-                  case "$candidate" in ""|"(none)") continue ;; esac
-                  if dpkg --compare-versions "$candidate" ge "$fixed"; then echo "$name $fixed $candidate"; fi
-                done' < "$RUNNER_TEMP/waiting-pkgs.txt" > "$RUNNER_TEMP/published.txt"; then
-              python3 .github/scripts/cve_pipeline.py backlog \
-                --trivy-json trivy-results.json --issues-json "$issues" \
-                --published "$RUNNER_TEMP/published.txt" --out cve-backlog/backlog.json
-            else
+            # The first token after FROM that is not a flag. `FROM --platform=$BUILDPLATFORM
+            # image` would otherwise hand `docker run` the flag. That failure is soft -- the
+            # probe just sets probe_ok=false -- so a wrong answer here would surface only as
+            # every waiting issue staying waiting forever, with nothing naming the cause.
+            base=$(awk 'toupper($1) == "FROM" {
+                          for (i = 2; i <= NF; i++) if ($i !~ /^-/) { print $i; exit }
+                        }' docker/Dockerfile.baseimage)
+            if [ -z "$base" ]; then
               probe_ok=false
-              echo "::warning::The apt probe failed; no open os-package issue is actionable this run"
+              echo "::error::Could not read a base image from the FROM line of docker/Dockerfile.baseimage; no open os-package issue is actionable this run"
+            else
+              echo "::notice::Asking apt in $base whether Ubuntu has published fixes for:"
+              cat "$RUNNER_TEMP/waiting-pkgs.txt"
+              # Package names and fixed versions were validated as Debian-shaped by
+              # `backlog` before reaching this loop.
+              if docker run --rm -i --user root --entrypoint /bin/bash "$base" -c '
+                  set -eu
+                  # Error-Mode=any: without it apt-get update exits 0 when only some index
+                  # fetches fail. Every candidate would then come back empty, the probe
+                  # would succeed with no output, and probe_ok -- which exists to catch
+                  # exactly this -- would stay true while nothing was really asked.
+                  apt-get update -qq -o APT::Update::Error-Mode=any >/dev/null
+                  while read -r name fixed; do
+                    candidate=$(apt-cache policy "$name" 2>/dev/null | sed -n "s/^ *Candidate: *//p")
+                    case "$candidate" in ""|"(none)") continue ;; esac
+                    if dpkg --compare-versions "$candidate" ge "$fixed"; then echo "$name $fixed $candidate"; fi
+                  done' < "$RUNNER_TEMP/waiting-pkgs.txt" > "$RUNNER_TEMP/published.txt"; then
+                python3 .github/scripts/cve_pipeline.py backlog \
+                  --trivy-json trivy-results.json --issues-json "$issues" \
+                  --published "$RUNNER_TEMP/published.txt" --out cve-backlog/backlog.json
+              else
+                probe_ok=false
+                echo "::warning::The apt probe failed; no open os-package issue is actionable this run"
+              fi
             fi
           fi
           jq --argjson ok "$probe_ok" '. + {probe_ok: $ok}' cve-backlog/backlog.json \
@@ -950,7 +970,7 @@ jobs:
           # `.comments[]` on null would abort this step under `set -e`).
           gh issue list --repo "$GITHUB_REPOSITORY" \
             --label cve --state open \
-            --json number,title,body,labels,comments --limit 200 \
+            --json number,title,body,labels,comments --limit 1000 \
           | jq '[ .[]
                   | .comments = [ (.comments // [])[]
                       | select(.authorAssociation == "OWNER"
@@ -962,6 +982,13 @@ jobs:
           # silently losing them would be worse than the crash the guard above prevents.
           kept=$(jq '[.[].comments | length] | add // 0' .cve-fix-context/open-issues.json)
           echo "::notice::Retained $kept maintainer comment(s) across open cve issues"
+          # An issue past the limit is simply absent from the agent's world: it reads the
+          # list as the whole backlog and reports everything else under "Not assessed",
+          # so a truncated list looks exactly like a complete one.
+          if [ "$(jq 'length' .cve-fix-context/open-issues.json)" -ge 1000 ]; then
+            echo "::error::More than 1000 open cve issues; refusing to run the fix agent on a truncated list"
+            exit 1
+          fi
           # `labels` and `statusCheckRollup` both feed the dedup rule in the prompt:
           #   - a PR already marked `superseded` is not competition, it is waiting to be
           #     closed. Leaving it in made the rule self-trapping: a human closing the
@@ -1819,6 +1846,26 @@ jobs:
             echo "::notice::To force a refetch, bump ARG REBUILD_EPOCH in docker/Dockerfile.baseimage instead"
             exit 1
           fi
+
+          # A REBUILD_EPOCH bump changes that ARG's value and nothing else in the file.
+          # The prompt says so; until now nothing checked, and the two guards around it
+          # do not cover the gap -- the path allowlist admits any `docker/Dockerfile.*`,
+          # and the apt guard above only catches the append shape. So a bump could carry
+          # an arbitrary rewrite of a RUN line through as a "cache-busting refetch".
+          # Shape (b), an inline mitigation, does not need the bump on this file anyway:
+          # changing a RUN line busts the cache by itself.
+          epoch_file=docker/Dockerfile.baseimage
+          epoch_diff=$(git diff --cached -U0 -- "$epoch_file" \
+            | grep -E '^[+-]' | grep -vE '^(\+\+\+|---)' || true)
+          epoch_hits=$(printf '%s\n' "$epoch_diff" \
+            | grep -cE '^[+-][[:space:]]*ARG[[:space:]]+REBUILD_EPOCH=' || true)
+          epoch_other=$(printf '%s\n' "$epoch_diff" \
+            | grep -vE '^[+-][[:space:]]*ARG[[:space:]]+REBUILD_EPOCH=' | grep -c . || true)
+          if [ "$epoch_hits" -gt 0 ] && [ "$epoch_other" -gt 0 ]; then
+            echo "::error::The patch bumps ARG REBUILD_EPOCH and changes $epoch_other other line(s) in $epoch_file — a rebuild must change that ARG's value and nothing else"
+            git diff --cached -- "$epoch_file" | sed 's/^/  /'
+            exit 1
+          fi
           # Secret scan (defence-in-depth) of everything this job publishes: the diff,
           # and the agent-written PR body and title. gitleaks is installed by the
           # "Install gitleaks" step above (it is NOT pre-installed on ubuntu-latest).
@@ -1827,7 +1874,11 @@ jobs:
           # The agent's TITLE.txt if it names every advisory the PR closes, otherwise a
           # title built from the closed issues' titles. Release notes list PRs by title.
           gh issue list --repo "$GITHUB_REPOSITORY" --label cve --state open \
-            --json number,title --limit 200 > "$RUNNER_TEMP/open-issues.json"
+            --json number,title --limit 1000 > "$RUNNER_TEMP/open-issues.json"
+          if [ "$(jq 'length' "$RUNNER_TEMP/open-issues.json")" -ge 1000 ]; then
+            echo "::error::More than 1000 open cve issues; cannot build the PR title"
+            exit 1
+          fi
           python3 .github/scripts/cve_pipeline.py pr-title \
             --title-file "$proposal/TITLE.txt" \
             --pr-body "$proposal/PROCEED.md" \
@@ -1925,9 +1976,16 @@ jobs:
           # partial is retired only by a full closure, which the closes=false rule
           # forbids -- so two epoch PRs for one mixed issue could never be reconciled.
           gh pr list --repo "$GITHUB_REPOSITORY" --label cve-fix --state open \
-            --limit 200 --json number,body,headRefName,files \
+            --limit 1000 --json number,body,headRefName,files \
           | jq '[ .[] | .files = [ (.files // [])[] | .path ] ]' \
             > "$RUNNER_TEMP/open-fix-prs.json"
+          # Past the limit a PR this one replaces is invisible here and stays open for
+          # good. A warning, not an error: this step runs after the PR exists, so failing
+          # the job would leave it open AND unlabelled, which is the same outcome plus a
+          # red check. Say it loudly instead.
+          if [ "$(jq 'length' "$RUNNER_TEMP/open-fix-prs.json")" -ge 1000 ]; then
+            echo "::warning::More than 1000 open cve-fix PRs; some may not be marked superseded"
+          fi
           git diff --name-only HEAD~1 HEAD > "$RUNNER_TEMP/new-files.txt"
           # Which of them this PR *provably* replaces: every issue they cover is covered
           # here too, their number is lower, and their branch is one we created. Coverage

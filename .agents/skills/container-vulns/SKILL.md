@@ -94,6 +94,14 @@ line. The guard is narrow by design: it checks the resulting file (with backslas
 package list, so a bare `apt-get upgrade -y` and unrelated edits in the same `RUN` block (such
 as `1e1eadef`, which dropped pebble) pass.
 
+It also rejects a patch that bumps `ARG REBUILD_EPOCH` **and** changes any other line of
+`docker/Dockerfile.baseimage`. The prompt asks for the ARG's value and nothing else; this is
+where that becomes a control. Neither neighbouring guard covers it — the path allowlist admits
+any `docker/Dockerfile.*`, and the apt guard only catches the append shape — so without it a
+rewritten `RUN` line could ride into a PR described as a cache-busting refetch. An inline
+mitigation (shape **b**) on this file does not need the bump anyway: changing a `RUN` line busts
+the cache by itself.
+
 Because the PR's own CI rebuilds all twelve images and re-scans each with Trivy, **green checks
 are the proof the refetch actually cleared the CVE**. Nothing reaches quay without a human merge.
 
