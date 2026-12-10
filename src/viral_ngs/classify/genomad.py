@@ -1,4 +1,8 @@
 '''geNomad viral and plasmid identification tool'''
+import csv
+import datetime
+import hashlib
+import json
 import logging
 import os
 import os.path
@@ -12,7 +16,96 @@ from builtins import super
 
 log = logging.getLogger(__name__)
 
+# Everything below is transcribed from geNomad 1.13.0 -- the column headers from
+# genomad/modules/summary.py, the parameter defaults and presets from
+# genomad/cli.py, and the JSON shape from genomad/utils.py::write_execution_info.
+# We reproduce them so that an empty input still yields geNomad's normal output
+# layout (see _write_empty_outputs). Upstream writes the headers as fixed string
+# literals: neither score calibration nor --lenient-taxonomy/--full-ictv-lineage
+# changes a column. Re-verify all of this whenever the genomad version pinned in
+# docker/requirements/classify.txt changes.
+GENOMAD_OUTPUT_CONTRACT_VERSION = '1.13.0'
+
+GENOMAD_VIRUS_SUMMARY_HEADER = (
+    'seq_name', 'length', 'topology', 'coordinates', 'n_genes', 'genetic_code',
+    'virus_score', 'fdr', 'n_hallmarks', 'marker_enrichment', 'taxonomy',
+)
+GENOMAD_PLASMID_SUMMARY_HEADER = (
+    'seq_name', 'length', 'topology', 'n_genes', 'genetic_code', 'plasmid_score',
+    'fdr', 'n_hallmarks', 'marker_enrichment', 'conjugation_genes', 'amr_genes',
+)
+# geNomad writes the same header to the virus and plasmid gene tables.
+GENOMAD_GENES_HEADER = (
+    'gene', 'start', 'end', 'length', 'strand', 'gc_content', 'genetic_code',
+    'rbs_motif', 'marker', 'evalue', 'bitscore', 'uscg', 'plasmid_hallmark',
+    'virus_hallmark', 'taxid', 'taxname', 'annotation_conjscan', 'annotation_amr',
+    'annotation_accessions', 'annotation_description',
+)
+
+# The key order here is write_execution_info's key order, which is deliberately
+# preserved when the parameters are serialized. It is NOT the positional order
+# geNomad's set_preset_values() uses -- there the marker-enrichment and hallmark
+# groups are swapped -- which is why the presets below are keyed by name too.
+GENOMAD_SUMMARY_DEFAULTS = {
+    'min_score': 0.7,
+    'max_fdr': 0.1,
+    'min_number_genes': 1,
+    'min_plasmid_hallmarks': 0,
+    'min_plasmid_hallmarks_short_seqs': 1,
+    'min_virus_hallmarks': 0,
+    'min_virus_hallmarks_short_seqs': 1,
+    'min_plasmid_marker_enrichment': 0.1,
+    'min_virus_marker_enrichment': 0.0,
+    'max_uscg': 4,
+}
+GENOMAD_FILTER_PRESETS = {
+    'conservative': {
+        'min_score': 0.8,
+        'max_fdr': 0.05,
+        'min_number_genes': 1,
+        'min_plasmid_hallmarks': 1,
+        'min_plasmid_hallmarks_short_seqs': 1,
+        'min_virus_hallmarks': 1,
+        'min_virus_hallmarks_short_seqs': 1,
+        'min_plasmid_marker_enrichment': 1.5,
+        'min_virus_marker_enrichment': 1.5,
+        'max_uscg': 2,
+    },
+    'relaxed': {
+        'min_score': 0,
+        'max_fdr': 1,
+        'min_number_genes': 0,
+        'min_plasmid_hallmarks': 0,
+        'min_plasmid_hallmarks_short_seqs': 0,
+        'min_virus_hallmarks': 0,
+        'min_virus_hallmarks_short_seqs': 0,
+        'min_plasmid_marker_enrichment': -100,
+        'min_virus_marker_enrichment': -100,
+        'max_uscg': 100,
+    },
+}
+
+# Magic bytes for the compression formats geNomad's utils.is_compressed detects.
+# It sniffs content rather than the file name, and so do we, because the output
+# prefix depends on the answer.
+GENOMAD_COMPRESSION_MAGIC = (b'\x1f\x8b', b'BZh', b'\xfd7zXZ\x00')
+
 class Genomad(core.Tool):
+
+    SUMMARY_DIR_SUFFIX = '_summary'
+
+    # Logical name -> file name suffix, within <out_dir>/<prefix>_summary/.
+    SUMMARY_FILE_SUFFIXES = {
+        'summary_json': '_summary.json',
+        'virus_summary': '_virus_summary.tsv',
+        'plasmid_summary': '_plasmid_summary.tsv',
+        'virus_genes': '_virus_genes.tsv',
+        'plasmid_genes': '_plasmid_genes.tsv',
+        'virus_fasta': '_virus.fna',
+        'plasmid_fasta': '_plasmid.fna',
+        'virus_proteins': '_virus_proteins.faa',
+        'plasmid_proteins': '_plasmid_proteins.faa',
+    }
 
     def __init__(self, install_methods=None):
         if not install_methods:
@@ -82,6 +175,106 @@ class Genomad(core.Tool):
         # For files >1024 bytes, assume non-empty for performance
         return False
 
+    @staticmethod
+    def _is_compressed(path):
+        '''Detect compression the way geNomad does, by magic bytes not file name.'''
+        with open(path, 'rb') as inf:
+            head = inf.read(6)
+        return any(head.startswith(magic) for magic in GENOMAD_COMPRESSION_MAGIC)
+
+    @classmethod
+    def _output_prefix(cls, in_fasta):
+        '''Reproduce the output prefix geNomad derives from an input file name.
+
+        geNomad takes the stem of the input path, then strips one further
+        extension when the file is actually compressed, so both sample.fasta
+        and sample.fasta.gz yield "sample".
+        '''
+        prefix = os.path.splitext(os.path.basename(in_fasta))[0]
+        if cls._is_compressed(in_fasta):
+            prefix = prefix.rsplit('.', 1)[0]
+        return prefix
+
+    def summary_paths(self, in_fasta, out_dir):
+        '''Return the paths geNomad will write for this input, by logical name.
+
+        Args:
+          in_fasta: Input FASTA file the run is based on.
+          out_dir: Output directory passed to geNomad.
+
+        Returns:
+          Dict with a 'summary_dir' key plus one key per entry in
+          SUMMARY_FILE_SUFFIXES. Public so callers can locate outputs without
+          reimplementing geNomad's prefix rule.
+        '''
+        prefix = self._output_prefix(in_fasta)
+        summary_dir = os.path.join(out_dir, prefix + self.SUMMARY_DIR_SUFFIX)
+        paths = {'summary_dir': summary_dir}
+        for key, suffix in self.SUMMARY_FILE_SUFFIXES.items():
+            paths[key] = os.path.join(summary_dir, prefix + suffix)
+        return paths
+
+    @staticmethod
+    def _effective_summary_parameters(filter_preset=None, **filters):
+        '''Resolve the summary filter parameters geNomad would have recorded.
+
+        Defaults, then the preset if one was given, then any explicit values.
+        Comparisons are against None throughout: 0, 0.0 and negative numbers are
+        all legitimate explicit settings.
+        '''
+        parameters = dict(GENOMAD_SUMMARY_DEFAULTS)
+        if filter_preset is not None:
+            parameters.update(GENOMAD_FILTER_PRESETS[filter_preset])
+        for key in GENOMAD_SUMMARY_DEFAULTS:
+            value = filters.get(key)
+            if value is not None:
+                parameters[key] = value
+        return parameters
+
+    def _write_empty_outputs(self, in_fasta, out_dir, parameters):
+        '''Write geNomad's normal summary layout for an input with no sequences.
+
+        geNomad itself cannot be run on empty input, but downstream workflows
+        still declare its outputs, so we synthesize them: header-only tables,
+        zero-length sequence files, and the execution-info JSON.
+        '''
+        paths = self.summary_paths(in_fasta, out_dir)
+        file.mkdir_p(paths['summary_dir'])
+
+        for key, header in (('virus_summary', GENOMAD_VIRUS_SUMMARY_HEADER),
+                            ('plasmid_summary', GENOMAD_PLASMID_SUMMARY_HEADER),
+                            ('virus_genes', GENOMAD_GENES_HEADER),
+                            ('plasmid_genes', GENOMAD_GENES_HEADER)):
+            with open(paths[key], 'wt') as outf:
+                csv.writer(outf, delimiter='\t', lineterminator='\n').writerow(header)
+
+        for key in ('virus_fasta', 'plasmid_fasta', 'virus_proteins', 'plasmid_proteins'):
+            file.make_empty(paths[key])
+
+        self._write_summary_json(in_fasta, paths['summary_json'], parameters)
+
+    @staticmethod
+    def _write_summary_json(in_fasta, json_path, parameters):
+        '''Write the execution-info JSON in geNomad's write_execution_info shape.
+
+        Deliberately carries no marker of its own: a consumer reading this file
+        should not have to care whether geNomad or we wrote it.
+        '''
+        digest = hashlib.md5()
+        with open(in_fasta, 'rb') as inf:
+            for chunk in iter(lambda: inf.read(1024 * 1024), b''):
+                digest.update(chunk)
+
+        execution_info = {
+            'module': 'summary',
+            'input': os.path.basename(in_fasta),
+            'input_md5': digest.hexdigest(),
+            'start_time': datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(),
+            'parameters': parameters,
+        }
+        with open(json_path, 'wt') as outf:
+            outf.write(json.dumps(execution_info, indent=4) + '\n')
+
     def end_to_end(self, in_fasta, db_path, out_dir, num_threads=None,
                    cleanup=False, restart=False, filter_preset=None,
                    enable_score_calibration=False, composition=None,
@@ -131,9 +324,21 @@ class Genomad(core.Tool):
         # Create output directory
         file.mkdir_p(out_dir)
 
-        # Check for empty input FASTA
+        # Check for empty input FASTA. geNomad cannot run on one, but downstream
+        # workflows still declare its outputs, so write the layout ourselves.
         if self._is_fasta_empty(in_fasta):
-            log.warning("Input FASTA is empty, skipping geNomad")
+            log.warning("Input FASTA is empty, skipping geNomad and writing empty outputs")
+            self._write_empty_outputs(
+                in_fasta,
+                out_dir,
+                self._effective_summary_parameters(
+                    filter_preset=filter_preset,
+                    min_score=min_score,
+                    max_fdr=max_fdr,
+                    min_number_genes=min_number_genes,
+                    max_uscg=max_uscg,
+                ),
+            )
             return
 
         # Build options
