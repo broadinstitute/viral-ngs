@@ -405,3 +405,83 @@ not need special-case “no output produced” handling for empty samples.
 | Write `read_hits.tsv` alongside `summary.tsv` from extract. | `summary.tsv` is the human-readable surface; `read_hits.tsv` is a minimal read-to-hit table retained as a secondary output for consumers that only need the mapping. |
 | Default missing taxonomy to `Unclassified RdRP`. | The current reference domain is palmDB/RdRP. A fixed sentinel keeps `summary.tsv` and top-taxa output well-formed when a hit is absent from the taxonomy map. |
 | Report `highest` taxonomy for extract and `deepest` for top-taxa. | Read-level summaries favor a stable broad label, while focal top-taxa reporting wants the most specific name available. |
+
+## geNomad
+
+`metagenomics genomad` wraps `genomad end-to-end`. geNomad names every output
+after the input file, so the public surface is
+`<out_dir>/<prefix>_summary/`, where `<prefix>` is the input basename with its
+extension removed, and a second extension removed when the file is actually
+compressed. geNomad decides "actually compressed" by reading the file's first
+bytes rather than its name, and `Genomad._output_prefix` follows it in that, so
+a gzipped file named `.fasta` derives the same prefix either way.
+
+### Output Path Contract
+
+`Genomad.summary_paths()` is the supported way to locate outputs; it returns the
+`summary_dir` plus one path per logical name. These nine files make up the
+summary directory:
+
+| Logical name | File | Produced by |
+| --- | --- | --- |
+| `summary_json` | `<prefix>_summary.json` | always |
+| `virus_summary` | `<prefix>_virus_summary.tsv` | always |
+| `plasmid_summary` | `<prefix>_plasmid_summary.tsv` | always |
+| `virus_fasta` | `<prefix>_virus.fna` | always |
+| `plasmid_fasta` | `<prefix>_plasmid.fna` | always |
+| `virus_genes` | `<prefix>_virus_genes.tsv` | the annotation module |
+| `plasmid_genes` | `<prefix>_plasmid_genes.tsv` | the annotation module |
+| `virus_proteins` | `<prefix>_virus_proteins.faa` | the annotation module |
+| `plasmid_proteins` | `<prefix>_plasmid_proteins.faa` | the annotation module |
+
+Because the prefix follows the input file name, a pipeline author cannot declare
+static output paths without reimplementing that rule. The optional `--outVirusSummary`,
+`--outPlasmidSummary`, `--outVirusGenes`, `--outPlasmidGenes`, `--outVirusFasta`,
+`--outPlasmidFasta`, `--outVirusProteins`, `--outPlasmidProteins` and
+`--outSummaryJson` arguments copy the corresponding file to a path the caller
+picks. Missing parent directories are created; a destination that resolves to
+the source file is left alone; a requested file that was not produced raises
+`FileNotFoundError` rather than silently leaving a gap, since the only realistic
+cause is the prefix rule having drifted from geNomad's.
+
+### Missing And Empty Input Contract
+
+Missing input raises `FileNotFoundError` and a database path that is not a
+directory raises `ValueError`. An existing but empty FASTA is a valid no-hit
+case: geNomad is not invoked, and the wrapper writes the summary directory
+itself, so a WDL task declaring `File virus_summary` does not fail on negative
+controls and failed assemblies.
+
+For empty input, `metagenomics genomad` writes:
+
+- `_virus_summary.tsv`, `_plasmid_summary.tsv`, `_virus_genes.tsv` and
+  `_plasmid_genes.tsv` as header-only files
+- `_virus.fna`, `_plasmid.fna`, `_virus_proteins.faa` and `_plasmid_proteins.faa`
+  as zero-length files
+- `_summary.json` in the same shape as geNomad's
+  `utils.write_execution_info`: `module`, `input`, `input_md5`, `start_time` and
+  the ten summary `parameters`, resolved through any `--filterPreset` so the
+  file agrees with what geNomad would have recorded for the same flags
+
+Only `<prefix>_summary/` is guaranteed. The `<prefix>_summary.log` file and the
+intermediate `_annotate/`, `_find_proviruses/` and `_*_classification/`
+directories are not synthesized, and `--cleanup` and `--restart` have nothing to
+act on. Stale outputs from an earlier run under a *different* input file name
+are not removed, because they belong to a different prefix.
+
+The column headers, filter defaults and presets are transcribed from geNomad
+1.13.0, which is why `docker/requirements/classify.txt` floors the pin there and
+caps it below 2.0. Upstream writes the headers as fixed string literals, so
+score calibration and the taxonomy flags do not vary them; score calibration
+only decides whether the always-present `fdr` column holds a number or `NA`.
+
+### Design Decisions
+
+| Decision | Rationale |
+| --- | --- |
+| Synthesize geNomad's summary layout in the wrapper for empty input. | geNomad cannot run on an empty FASTA, but workflows still declare its outputs. Writing nothing makes every negative control a task failure. |
+| Resolve `--filterPreset` into the synthesized JSON. | geNomad resolves presets before recording parameters, so echoing raw user values would make the empty-input JSON disagree with a real run's for the same flags. |
+| Key the filter defaults and presets by name, not position. | geNomad passes preset values positionally in a different order than it serializes them — the marker-enrichment and hallmark groups are swapped — so a positional mapping would quietly write an enrichment score into a hallmark count. |
+| Validate all ten preset-conflicting filters, not just four. | geNomad refuses the combination itself; catching it up front turns a failure partway through a long run into an immediate error. |
+| Leave the marker enrichment scores unbounded below. | geNomad's own `--relaxed` preset sets them to -100, so a non-negative check would reject legitimate values. |
+| Raise when a requested `--out*` source is missing. | That can only happen if our prefix derivation has drifted from geNomad's, which is precisely the failure that should be loud. |

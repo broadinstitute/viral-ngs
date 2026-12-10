@@ -8,7 +8,12 @@ blast>=2.15.0
 # explicit columns= arg). Revisit the pin when DuckDB 2.0 ships and
 # the SQL paths have been validated against it.
 duckdb>=1.1.0,<2.0
-genomad>=1.11.0
+# Floor at 1.13.0 and cap below 2.0: classify/genomad.py transcribes geNomad's
+# summary column headers and filter defaults so it can write that layout for an
+# empty input, and every genomad unit test mocks the subprocess, so an upstream
+# column change would go unnoticed. Re-verify those constants against
+# genomad/modules/summary.py before moving this pin.
+genomad>=1.13.0,<2.0
 # Pin <2.19: conda-forge tensorflow 2.19.1 ships libtensorflow_cc.so.2
 # with PT_GNU_STACK marked executable, which glibc refuses to load on
 # hardened kernels (ImportError: "cannot enable executable stack as
