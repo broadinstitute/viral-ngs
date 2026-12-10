@@ -13,6 +13,18 @@ CheckV's distributed ground truth calls this a 7,028-base proviral contig
 with a 4,899-base viral region followed by microbial host sequence.
 The accompanying upstream license is retained in `CHECKV_LICENSE`.
 
+The opt-in integration test asserts this contig's completeness, quality tier,
+and host-region values with DB v1.5 and DIAMOND 2.0.4 (96.83% completeness,
+top AAI hit CheckV-027556), and requires the same results alone as in mixed
+input. Under DIAMOND 2.2.x, CheckV 1.1.1 mis-groups interleaved hits and this
+contig scores 96.97% alone but 98.86% in the test's mixed input. CheckV's
+packaged ground truth (100.0%) reflects interleaved output, so it is not used.
+
+`no_genes.fna` is a synthetic 150-base random sequence generated with Python's
+`random.seed(1148)`. CheckV 1.1.1's pyrodigal-gv gene caller predicts no genes
+in it. Alone, it makes CheckV's `end_to_end` fail in hmmsearch; mixed with
+other contigs, CheckV reports it as Not-determined.
+
 The real-database integration test also reuses the first complete RNA-virus
 record from `tests/input/ebola.fasta` and the first influenza segment from
 `tests/input/TestOrderAndOrient/ref.influenza.fasta`. It adds a geNomad-style

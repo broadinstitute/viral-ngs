@@ -254,6 +254,74 @@ def test_zero_exit_does_not_export_previous_results(tool, inputs, tmp_path):
     assert not export.exists()
 
 
+def test_previous_outputs_are_removed_before_checkv_runs(tool, inputs):
+    # Freshness must not depend on filesystem timestamp resolution.
+    output = inputs[2]
+    output.mkdir()
+    for filename in OUTPUTS:
+        (output / filename).write_text('previous result\n')
+    (output / 'tmp').mkdir()
+
+    def run(argv, **kwargs):
+        assert [f for f in OUTPUTS if (output / f).exists()] == []
+        assert (output / 'tmp').is_dir(), 'intermediates are kept so CheckV can resume'
+        for filename in OUTPUTS:
+            (output / filename).write_text(HEADERS.get(filename, ''))
+
+    with patch('subprocess.check_call', side_effect=run):
+        tool.end_to_end(*inputs)
+    assert (output / 'quality_summary.tsv').read_text() == HEADERS['quality_summary.tsv']
+
+
+def _fail_after_gene_calling(proteins_text, reached_hmmsearch=True):
+    """Simulate CheckV 1.1.1 failing in its contamination module's hmmsearch step."""
+    def run(argv, **kwargs):
+        tmp = pathlib.Path(kwargs['cwd']) / argv[3] / 'tmp'
+        tmp.mkdir(parents=True, exist_ok=True)
+        (tmp / 'proteins.faa').write_text(proteins_text)
+        if reached_hmmsearch:
+            (tmp / 'hmmsearch').mkdir(exist_ok=True)
+        raise subprocess.CalledProcessError(1, argv)
+    return run
+
+
+@pytest.mark.parametrize('restart', [False, True])
+def test_no_predicted_genes_resumes_checkv_with_empty_searches(tool, inputs, upstream, restart):
+    calls = []
+    complete = upstream.side_effect
+    fail = _fail_after_gene_calling('')
+
+    def run(argv, **kwargs):
+        calls.append(list(argv))
+        if len(calls) == 1:
+            fail(argv, **kwargs)
+        tmp = inputs[2] / 'tmp'
+        for name in ('hmmsearch.txt', 'hmmsearch_checkpoint', 'diamond.tsv', 'diamond_checkpoint'):
+            assert (tmp / name).read_bytes() == b'', name
+        complete(argv, **kwargs)
+
+    upstream.side_effect = run
+    tool.end_to_end(*inputs, restart=restart, remove_tmp=True, out_quality_summary=inputs[2] / 'qs.tsv')
+    assert len(calls) == 2
+    assert ('--restart' in calls[0]) == restart
+    assert '--restart' not in calls[1], 'restarting would discard the empty search checkpoints'
+    assert calls[1] == [arg for arg in calls[0] if arg != '--restart']
+    assert (inputs[2] / 'qs.tsv').read_text() == HEADERS['quality_summary.tsv']
+
+
+@pytest.mark.parametrize('proteins_text,reached_hmmsearch', [
+    ('>NODE_1_1 # 1 # 99 # 1 # partial=00\nMKV*\n', True),
+    ('', False),
+], ids=['genes-predicted', 'failed-during-gene-calling'])
+def test_other_checkv_failures_are_propagated(tool, inputs, proteins_text, reached_hmmsearch):
+    run = _fail_after_gene_calling(proteins_text, reached_hmmsearch)
+    with patch('subprocess.check_call', side_effect=run) as check_call, \
+            pytest.raises(subprocess.CalledProcessError):
+        tool.end_to_end(*inputs)
+    check_call.assert_called_once()
+    assert not (inputs[2] / 'tmp' / 'hmmsearch_checkpoint').exists()
+
+
 def test_unexpected_database_hmm_filename_is_rejected(tool, inputs):
     (inputs[1] / 'hmm_db/checkv_hmms/split with spaces.hmm').touch()
     with patch('subprocess.check_call') as run, pytest.raises(ValueError, match='Database HMM'):
@@ -284,6 +352,16 @@ def test_unsafe_temporary_directory_is_rejected_before_running(tool, inputs, tmp
     with patch('subprocess.check_call') as run, pytest.raises(ValueError, match='temporary directory'):
         tool.end_to_end(*inputs)
     run.assert_not_called()
+
+
+def test_shell_safe_temporary_directory_punctuation_is_accepted(tool, inputs, upstream, tmp_path, monkeypatch):
+    # shlex.quote leaves these characters unquoted, so they are safe in CheckV's shell commands.
+    safe = tmp_path / 'scratch+v1@site=a:b,c%d'
+    safe.mkdir()
+    monkeypatch.setattr('tempfile.tempdir', str(safe))
+    tool.end_to_end(*inputs)
+    upstream.assert_called_once()
+    assert str(upstream.calls[0][4]).startswith(str(safe.resolve()))
 
 
 def test_database_contents_are_unchanged(tool, inputs, upstream):
