@@ -435,6 +435,20 @@ def test_main_genomad_single_file(genomad_inputs):
             min_number_genes=None,
             max_uscg=None,
             splits=4,
+            disable_find_proviruses=False,
+            disable_nn_classification=False,
+            lenient_taxonomy=False,
+            full_ictv_lineage=False,
+            sensitivity=None,
+            skip_integrase_identification=False,
+            skip_trna_identification=False,
+            force_auto=False,
+            min_plasmid_marker_enrichment=None,
+            min_virus_marker_enrichment=None,
+            min_plasmid_hallmarks=None,
+            min_plasmid_hallmarks_short_seqs=None,
+            min_virus_hallmarks=None,
+            min_virus_hallmarks_short_seqs=None,
             out_virus_summary=None,
             out_plasmid_summary=None,
             out_virus_genes=None,
@@ -502,6 +516,20 @@ def test_genomad_parser_invokes_tool(genomad_inputs):
             min_number_genes=2,
             max_uscg=3,
             splits=4,
+            disable_find_proviruses=False,
+            disable_nn_classification=False,
+            lenient_taxonomy=False,
+            full_ictv_lineage=False,
+            sensitivity=None,
+            skip_integrase_identification=False,
+            skip_trna_identification=False,
+            force_auto=False,
+            min_plasmid_marker_enrichment=None,
+            min_virus_marker_enrichment=None,
+            min_plasmid_hallmarks=None,
+            min_plasmid_hallmarks_short_seqs=None,
+            min_virus_hallmarks=None,
+            min_virus_hallmarks_short_seqs=None,
             out_virus_summary='/tmp/virus_summary.tsv',
             out_plasmid_summary='/tmp/plasmid_summary.tsv',
             out_virus_genes='/tmp/virus_genes.tsv',
@@ -619,3 +647,191 @@ def test_end_to_end_without_out_paths_writes_only_the_summary_dir(genomad_tool, 
         genomad_tool.end_to_end(empty_fasta, genomad_inputs['db_path'], out_dir)
 
     assert sorted(os.listdir(out_dir)) == ['empty_sample_summary']
+
+
+# geNomad end-to-end options that take no value.
+NEW_FLAG_OPTIONS = {
+    'disable_find_proviruses': '--disable-find-proviruses',
+    'disable_nn_classification': '--disable-nn-classification',
+    'lenient_taxonomy': '--lenient-taxonomy',
+    'full_ictv_lineage': '--full-ictv-lineage',
+    'skip_integrase_identification': '--skip-integrase-identification',
+    'skip_trna_identification': '--skip-trna-identification',
+    'force_auto': '--force-auto',
+}
+
+# geNomad end-to-end options that take a value: kwarg -> (flag, value).
+NEW_VALUE_OPTIONS = {
+    'sensitivity': ('--sensitivity', 6.5),
+    'min_plasmid_marker_enrichment': ('--min-plasmid-marker-enrichment', 1.25),
+    'min_virus_marker_enrichment': ('--min-virus-marker-enrichment', 2.5),
+    'min_plasmid_hallmarks': ('--min-plasmid-hallmarks', 3),
+    'min_plasmid_hallmarks_short_seqs': ('--min-plasmid-hallmarks-short-seqs', 4),
+    'min_virus_hallmarks': ('--min-virus-hallmarks', 5),
+    'min_virus_hallmarks_short_seqs': ('--min-virus-hallmarks-short-seqs', 6),
+}
+
+# The six summary filters that geNomad refuses to combine with a preset and that
+# the wrapper did not previously guard. --sensitivity is deliberately not here.
+NEW_PRESET_CONFLICTING_FILTERS = [
+    'min_plasmid_marker_enrichment',
+    'min_virus_marker_enrichment',
+    'min_plasmid_hallmarks',
+    'min_plasmid_hallmarks_short_seqs',
+    'min_virus_hallmarks',
+    'min_virus_hallmarks_short_seqs',
+]
+
+
+def test_end_to_end_passes_new_options_to_genomad(genomad_tool, genomad_inputs):
+    kwargs = {name: True for name in NEW_FLAG_OPTIONS}
+    kwargs.update({name: value for name, (_, value) in NEW_VALUE_OPTIONS.items()})
+
+    with patch('viral_ngs.classify.genomad.subprocess.check_call', autospec=True) as mock_check_call, \
+         patch('viral_ngs.classify.genomad.os.path.isdir', return_value=True), \
+         patch('viral_ngs.classify.genomad.file.mkdir_p'):
+
+        genomad_tool.end_to_end(genomad_inputs['fasta'], genomad_inputs['db_path'],
+                                genomad_inputs['out_dir'], **kwargs)
+
+        args = mock_check_call.call_args[0][0]
+
+    for flag in NEW_FLAG_OPTIONS.values():
+        assert flag in args, f'{flag} missing from {args}'
+    for flag, value in NEW_VALUE_OPTIONS.values():
+        assert util_misc.list_contains([flag, str(value)], args), f'{flag} missing from {args}'
+
+
+def test_end_to_end_omits_new_options_when_unset(genomad_tool, genomad_inputs):
+    with patch('viral_ngs.classify.genomad.subprocess.check_call', autospec=True) as mock_check_call, \
+         patch('viral_ngs.classify.genomad.os.path.isdir', return_value=True), \
+         patch('viral_ngs.classify.genomad.file.mkdir_p'):
+
+        genomad_tool.end_to_end(genomad_inputs['fasta'], genomad_inputs['db_path'],
+                                genomad_inputs['out_dir'])
+
+        args = mock_check_call.call_args[0][0]
+
+    for flag in list(NEW_FLAG_OPTIONS.values()) + [f for f, _ in NEW_VALUE_OPTIONS.values()]:
+        assert flag not in args
+
+
+@pytest.mark.parametrize('filter_name', NEW_PRESET_CONFLICTING_FILTERS)
+def test_end_to_end_rejects_filter_preset_with_new_filters(genomad_tool, genomad_inputs,
+                                                           filter_name):
+    with patch('viral_ngs.classify.genomad.os.path.isdir', return_value=True):
+        with pytest.raises(ValueError, match="filter_preset cannot be combined"):
+            genomad_tool.end_to_end(
+                genomad_inputs['fasta'],
+                genomad_inputs['db_path'],
+                genomad_inputs['out_dir'],
+                filter_preset='conservative',
+                **{filter_name: 1},
+            )
+
+
+def test_end_to_end_allows_sensitivity_with_filter_preset(genomad_tool, genomad_inputs):
+    """--sensitivity is an annotation knob, not a summary filter, so it is allowed."""
+    with patch('viral_ngs.classify.genomad.subprocess.check_call', autospec=True) as mock_check_call, \
+         patch('viral_ngs.classify.genomad.os.path.isdir', return_value=True), \
+         patch('viral_ngs.classify.genomad.file.mkdir_p'):
+
+        genomad_tool.end_to_end(genomad_inputs['fasta'], genomad_inputs['db_path'],
+                                genomad_inputs['out_dir'],
+                                filter_preset='relaxed', sensitivity=7.0)
+
+        args = mock_check_call.call_args[0][0]
+
+    assert '--relaxed' in args
+    assert util_misc.list_contains(['--sensitivity', '7.0'], args)
+
+
+@pytest.mark.parametrize('enrichment_kwarg', ['min_plasmid_marker_enrichment',
+                                              'min_virus_marker_enrichment'])
+def test_end_to_end_accepts_negative_marker_enrichment(genomad_tool, genomad_inputs,
+                                                       enrichment_kwarg):
+    """geNomad's own --relaxed preset uses -100, so negatives must be legal."""
+    with patch('viral_ngs.classify.genomad.subprocess.check_call', autospec=True) as mock_check_call, \
+         patch('viral_ngs.classify.genomad.os.path.isdir', return_value=True), \
+         patch('viral_ngs.classify.genomad.file.mkdir_p'):
+
+        genomad_tool.end_to_end(genomad_inputs['fasta'], genomad_inputs['db_path'],
+                                genomad_inputs['out_dir'], **{enrichment_kwarg: -100})
+
+        args = mock_check_call.call_args[0][0]
+
+    assert '-100' in args
+
+
+@pytest.mark.parametrize('hallmark_kwarg', ['min_plasmid_hallmarks',
+                                            'min_plasmid_hallmarks_short_seqs',
+                                            'min_virus_hallmarks',
+                                            'min_virus_hallmarks_short_seqs'])
+def test_end_to_end_rejects_negative_hallmarks(genomad_tool, genomad_inputs, hallmark_kwarg):
+    with patch('viral_ngs.classify.genomad.os.path.isdir', return_value=True):
+        with pytest.raises(ValueError, match="non-negative"):
+            genomad_tool.end_to_end(genomad_inputs['fasta'], genomad_inputs['db_path'],
+                                    genomad_inputs['out_dir'], **{hallmark_kwarg: -1})
+
+
+def test_end_to_end_rejects_negative_sensitivity(genomad_tool, genomad_inputs):
+    with patch('viral_ngs.classify.genomad.os.path.isdir', return_value=True):
+        with pytest.raises(ValueError, match="sensitivity"):
+            genomad_tool.end_to_end(genomad_inputs['fasta'], genomad_inputs['db_path'],
+                                    genomad_inputs['out_dir'], sensitivity=-0.5)
+
+
+def test_end_to_end_empty_input_summary_json_records_new_filters(genomad_tool, genomad_inputs,
+                                                                 empty_fasta):
+    with patch('viral_ngs.classify.genomad.subprocess.check_call', autospec=True), \
+         patch('viral_ngs.classify.genomad.os.path.isdir', return_value=True):
+        genomad_tool.end_to_end(empty_fasta, genomad_inputs['db_path'],
+                                genomad_inputs['out_dir'],
+                                min_plasmid_hallmarks=0,
+                                min_virus_hallmarks_short_seqs=9,
+                                min_plasmid_marker_enrichment=-2.0)
+
+    paths = genomad_tool.summary_paths(empty_fasta, genomad_inputs['out_dir'])
+    with open(paths['summary_json'], 'rt') as inf:
+        info = json.load(inf)
+
+    expected = dict(EXPECTED_DEFAULT_PARAMETERS)
+    expected.update(min_plasmid_hallmarks=0, min_virus_hallmarks_short_seqs=9,
+                    min_plasmid_marker_enrichment=-2.0)
+    assert info['parameters'] == expected
+
+
+def test_genomad_parser_passes_new_options(genomad_inputs):
+    """Round-trip every new option through argparse, both spellings included."""
+    from viral_ngs import metagenomics
+
+    with patch('viral_ngs.metagenomics.genomad.Genomad') as mock_genomad:
+        argv = [
+            genomad_inputs['fasta'],
+            genomad_inputs['db_path'],
+            genomad_inputs['out_dir'],
+            '--disableFindProviruses',
+            '--disable-nn-classification',
+            '--lenientTaxonomy',
+            '--full-ictv-lineage',
+            '--skipIntegraseIdentification',
+            '--skip-trna-identification',
+            '--forceAuto',
+            '--sensitivity', '6.5',
+            '--minPlasmidMarkerEnrichment', '1.25',
+            '--min-virus-marker-enrichment', '2.5',
+            '--minPlasmidHallmarks', '3',
+            '--min-plasmid-hallmarks-short-seqs', '4',
+            '--minVirusHallmarks', '5',
+            '--min-virus-hallmarks-short-seqs', '6',
+        ]
+        parser = metagenomics.parser_genomad(argparse.ArgumentParser())
+        args = parser.parse_args(argv)
+        args.func_main(args)
+
+        kwargs = mock_genomad.return_value.end_to_end.call_args[1]
+
+    for name in NEW_FLAG_OPTIONS:
+        assert kwargs[name] is True, f'{name} did not reach the wrapper'
+    for name, (_, value) in NEW_VALUE_OPTIONS.items():
+        assert kwargs[name] == value, f'{name} did not reach the wrapper'
