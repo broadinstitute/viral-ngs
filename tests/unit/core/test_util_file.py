@@ -345,3 +345,140 @@ class TestTarballMerger(TestCaseWithTmp):
             outf = os.path.join(temp_dir,self.raw_files[i])
 
             self.assertEqualContents(inf, outf)
+
+
+# ---------------------------------------------------------------------------
+# Temp names must never contain 'xms'/'xmx' (issue #1130): BBMap's shell
+# wrappers treat any argument containing either (case-insensitive, anywhere)
+# as a JVM heap flag. These tests are deterministic: they use fixed
+# prefixes/suffixes, and where the random part of a name matters, they script
+# tempfile's name generator rather than relying on real random names.
+# ---------------------------------------------------------------------------
+
+def _has_forbidden(s):
+    s = s.lower()
+    return 'xms' in s or 'xmx' in s
+
+
+FORBIDDEN_AFFIXES = [
+    dict(prefix='sampleXMS_'),
+    dict(suffix='_xmx.bam'),
+    dict(prefix='aXmSb', suffix='.XmX'),
+]
+
+
+@pytest.mark.parametrize('s, expected', [
+    ('', ''),
+    ('tmp', 'tmp'),
+    ('.bam', '.bam'),
+    ('xms', None),
+    ('XMX', None),
+    ('xmxms', None),
+    ('sample-XmS-01_', None),
+])
+def test_sanitize_tmp_affix(s, expected):
+    out = viral_ngs.core.file._sanitize_tmp_affix(s)
+    assert not _has_forbidden(out)
+    if expected is not None:
+        assert out == expected
+    else:
+        assert out != s
+
+
+@pytest.mark.parametrize('affixes', FORBIDDEN_AFFIXES)
+def test_mkstempfname_sanitizes_affixes(affixes):
+    fn = viral_ngs.core.file.mkstempfname(**affixes)
+    assert os.path.isfile(fn)
+    assert not _has_forbidden(os.path.basename(fn))
+
+
+@pytest.mark.parametrize('affixes', FORBIDDEN_AFFIXES)
+def test_tempfname_sanitizes_affixes(affixes):
+    with viral_ngs.core.file.tempfname(**affixes) as fn:
+        assert os.path.isfile(fn)
+        assert not _has_forbidden(os.path.basename(fn))
+
+
+def test_tempfnames_sanitizes_suffixes():
+    with viral_ngs.core.file.tempfnames(('.xms', '_XMX.bam'), prefix='pXmS') as fns:
+        for fn in fns:
+            assert os.path.isfile(fn)
+            assert not _has_forbidden(os.path.basename(fn))
+
+
+@pytest.mark.parametrize('affixes', FORBIDDEN_AFFIXES)
+def test_mkdtemp_sanitizes_affixes(affixes):
+    d = viral_ngs.core.file.mkdtemp(**affixes)
+    assert os.path.isdir(d)
+    assert not _has_forbidden(os.path.basename(d))
+
+
+@pytest.mark.parametrize('affixes', FORBIDDEN_AFFIXES)
+def test_tmp_dir_sanitizes_affixes(affixes):
+    with viral_ngs.core.file.tmp_dir(**affixes) as d:
+        assert os.path.isdir(d)
+        assert not _has_forbidden(os.path.basename(d))
+
+
+def test_set_tmp_dir_sanitizes_name():
+    d = viral_ngs.core.file.set_tmp_dir('cmdXMS')
+    try:
+        assert os.path.isdir(d)
+        assert not _has_forbidden(os.path.basename(d))
+    finally:
+        viral_ngs.core.file.destroy_tmp_dir(d)
+
+
+@pytest.fixture
+def scripted_tmp_names(monkeypatch):
+    '''Make tempfile's "random" name generator yield the given names, in order.'''
+    def _script(names):
+        it = iter(names)
+        monkeypatch.setattr(tempfile, '_get_candidate_names', lambda: it)
+    return _script
+
+
+SKIPPED_NAMES = ['abxmsdef', 'ABXMXdef']
+
+
+def test_mkstempfname_skips_forbidden_random_part(scripted_tmp_names, tmpdir_function):
+    scripted_tmp_names(SKIPPED_NAMES + ['abcdefgh'])
+    fn = viral_ngs.core.file.mkstempfname(suffix='.txt', prefix='pre_', directory=tmpdir_function)
+    assert os.path.basename(fn) == 'pre_abcdefgh.txt'
+    assert sorted(os.listdir(tmpdir_function)) == ['pre_abcdefgh.txt']
+
+
+def test_mkdtemp_skips_forbidden_random_part(scripted_tmp_names, tmpdir_function):
+    scripted_tmp_names(SKIPPED_NAMES + ['abcdefgh'])
+    d = viral_ngs.core.file.mkdtemp(suffix='.d', prefix='pre_', dir=tmpdir_function)
+    assert os.path.basename(d) == 'pre_abcdefgh.d'
+    assert sorted(os.listdir(tmpdir_function)) == ['pre_abcdefgh.d']
+
+
+def test_tmp_dir_skips_forbidden_random_part(scripted_tmp_names, tmpdir_function):
+    scripted_tmp_names(SKIPPED_NAMES + ['abcdefgh'])
+    with viral_ngs.core.file.tmp_dir(prefix='pre_', dir=tmpdir_function) as d:
+        assert os.path.basename(d) == 'pre_abcdefgh'
+        assert sorted(os.listdir(tmpdir_function)) == ['pre_abcdefgh']
+
+
+def test_forbidden_junction_of_prefix_and_random_part(scripted_tmp_names, tmpdir_function):
+    # prefix ending in 'x' + random part starting with 'ms' -> 'xms' at the seam
+    scripted_tmp_names(['msabcdef', 'abcdefgh'])
+    fn = viral_ngs.core.file.mkstempfname(prefix='pre_x', directory=tmpdir_function)
+    assert os.path.basename(fn) == 'pre_xabcdefgh'
+    assert sorted(os.listdir(tmpdir_function)) == ['pre_xabcdefgh']
+
+
+def test_mkstempfname_gives_up_and_cleans_up(scripted_tmp_names, tmpdir_function):
+    scripted_tmp_names('xms%05d' % i for i in range(100000))
+    with pytest.raises(FileExistsError):
+        viral_ngs.core.file.mkstempfname(directory=tmpdir_function)
+    assert os.listdir(tmpdir_function) == []
+
+
+def test_mkdtemp_gives_up_and_cleans_up(scripted_tmp_names, tmpdir_function):
+    scripted_tmp_names('xmx%05d' % i for i in range(100000))
+    with pytest.raises(FileExistsError):
+        viral_ngs.core.file.mkdtemp(dir=tmpdir_function)
+    assert os.listdir(tmpdir_function) == []

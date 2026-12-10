@@ -134,15 +134,73 @@ def check_paths(read=(), write=(), read_and_write=()):
             if not (os.path.isfile(fname) and os.access(fname, os.W_OK)):
                 raise PermissionError('Cannot write ' + fname)
 
+# Substrings (case-insensitive) that must never appear in a temp file or
+# directory name we generate. BBMap's shell wrappers (parseJavaArgs in
+# javasetup.sh) treat any argument containing 'xms' or 'xmx' anywhere as a JVM
+# heap flag, so a path like tmpdir=/tmp/abxmsdef/ makes Java refuse to start.
+# See https://github.com/broadinstitute/viral-ngs/issues/1130
+TMP_NAME_FORBIDDEN_SUBSTRINGS = ('xms', 'xmx')
+
+# How many random names to try before giving up. Each random part has roughly
+# a 0.02% chance of being rejected, so this is never reached in practice.
+_TMP_NAME_MAX_TRIES = 100
+
+
+def _has_forbidden_tmp_substring(s):
+    s = s.lower()
+    return any(bad in s for bad in TMP_NAME_FORBIDDEN_SUBSTRINGS)
+
+
+def _sanitize_tmp_affix(s):
+    '''Break up any forbidden substring in a temp name prefix or suffix by
+    inserting an underscore after its first character (e.g. xms -> x_ms).'''
+    if not s:
+        return s
+    while True:
+        lower = s.lower()
+        hits = [i for i in (lower.find(bad) for bad in TMP_NAME_FORBIDDEN_SUBSTRINGS) if i >= 0]
+        if not hits:
+            return s
+        i = min(hits) + 1
+        s = s[:i] + '_' + s[i:]
+
+
+def _safe_tmp_create(create, remove, suffix, prefix):
+    '''Call create(suffix, prefix) until the name it makes is free of
+    TMP_NAME_FORBIDDEN_SUBSTRINGS, removing each rejected file or directory.'''
+    suffix = _sanitize_tmp_affix(suffix)
+    prefix = _sanitize_tmp_affix(prefix)
+    for _ in range(_TMP_NAME_MAX_TRIES):
+        path = create(suffix, prefix)
+        # check the whole basename: a prefix ending in 'x' plus a random part
+        # starting with 'ms' still makes 'xms'
+        if not _has_forbidden_tmp_substring(os.path.basename(path)):
+            return path
+        remove(path)
+    raise FileExistsError('No usable temporary name found without any of {}'.format(
+        TMP_NAME_FORBIDDEN_SUBSTRINGS))
+
+
+def mkdtemp(suffix=None, prefix=None, dir=None):
+    '''Like tempfile.mkdtemp, but the name never contains any of
+    TMP_NAME_FORBIDDEN_SUBSTRINGS. Use this instead of tempfile.mkdtemp.'''
+    return _safe_tmp_create(
+        lambda sfx, pfx: tempfile.mkdtemp(suffix=sfx, prefix=pfx, dir=dir),
+        os.rmdir, suffix, prefix)
+
+
 def mkstempfname(suffix='', prefix='tmp', directory=None, text=False):
     ''' There's no other one-liner way to securely ask for a temp file by
         filename only.  This calls mkstemp, which does what we want, except
         that it returns an open file handle, which causes huge problems on NFS
         if we don't close it.  So close it first then return the name part only.
+        The name never contains any of TMP_NAME_FORBIDDEN_SUBSTRINGS.
     '''
-    fd, fn = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=directory, text=text)
-    os.close(fd)
-    return fn
+    def _create(sfx, pfx):
+        fd, fn = tempfile.mkstemp(prefix=pfx, suffix=sfx, dir=directory, text=text)
+        os.close(fd)
+        return fn
+    return _safe_tmp_create(_create, os.unlink, suffix, prefix)
 
 
 @contextlib.contextmanager
@@ -186,7 +244,7 @@ def tmp_dir(*args, **kwargs):
 
     name = None
     try:
-        name = tempfile.mkdtemp(**_args)
+        name = mkdtemp(**_args)
         yield name
     finally:
         if name is not None:
@@ -220,7 +278,7 @@ def set_tmp_dir(name):
         if e in os.environ:
             proposed_prefix.append(os.environ[e])
             break
-    tempfile.tempdir = tempfile.mkdtemp(prefix='-'.join(proposed_prefix) + '-', dir=util_cmd.find_tmp_dir())
+    tempfile.tempdir = mkdtemp(prefix='-'.join(proposed_prefix) + '-', dir=util_cmd.find_tmp_dir())
     os.environ['TMPDIR'] = tempfile.tempdir
     return tempfile.tempdir
 
@@ -238,7 +296,7 @@ def extract_tarball(tarfile, out_dir=None, threads=None, compression='auto', pip
     if not (tarfile == '-' or (os.path.exists(tarfile) and not os.path.isdir(tarfile))):
         raise Exception('file does not exist: %s' % tarfile)
     if out_dir is None:
-        out_dir = tempfile.mkdtemp(prefix='extract_tarball-')
+        out_dir = mkdtemp(prefix='extract_tarball-')
     else:
         mkdir_p(out_dir)
     assert compression in ('gz', 'bz2', 'lz4', 'zip', 'zst', 'none', 'auto')
@@ -318,7 +376,7 @@ def extract_tarball(tarfile, out_dir=None, threads=None, compression='auto', pip
 
 @contextlib.contextmanager
 def fifo(num_pipes=1, names=None, name=None):
-    pipe_dir = tempfile.mkdtemp()
+    pipe_dir = mkdtemp()
     pipe_paths = []
     if name is not None:
         names = [name]
