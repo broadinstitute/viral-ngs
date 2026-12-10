@@ -903,6 +903,8 @@ jobs:
       contents: read
       issues: read          # list open `cve` issues
       pull-requests: read   # list in-flight `cve-fix` PRs
+      checks: read          # statusCheckRollup on those PRs -- see the dedup rule
+      statuses: read        # the same rollup's commit statuses
       id-token: write       # OIDC → GCP WIF for Vertex AI
     steps:
       - name: Checkout repository
@@ -968,17 +970,28 @@ jobs:
           #   - failing checks mean a same-set PR is stuck, not done. An equal `Closes`
           #     set does not mean an equal fix: an epoch PR cannot be retried (docker.yml
           #     caches per branch), only replaced with a new epoch value.
-          gh pr list --repo "$GITHUB_REPOSITORY" \
-            --label cve-fix --state open \
-            --json number,title,headRefName,body,labels,statusCheckRollup --limit 200 \
-          | jq '[ .[]
+          # Soft: the rollup needs checks/statuses read, and if that ever comes back
+          # empty-handed the right outcome is an agent that treats every open PR as
+          # `checks: "ok"` -- conservative, it skips a same-set PR -- not a job that dies
+          # before proposing any fix at all.
+          if ! gh pr list --repo "$GITHUB_REPOSITORY" \
+               --label cve-fix --state open \
+               --json number,title,headRefName,body,labels,statusCheckRollup --limit 200 \
+               > "$RUNNER_TEMP/raw-fix-prs.json"; then
+            echo "::warning::Could not read PR check status; treating every open auto-fix PR as green"
+            gh pr list --repo "$GITHUB_REPOSITORY" \
+              --label cve-fix --state open \
+              --json number,title,headRefName,body,labels --limit 200 \
+              > "$RUNNER_TEMP/raw-fix-prs.json"
+          fi
+          jq '[ .[]
                   | select([.labels[].name] | index("superseded") | not)
                   | {number, title, headRefName, body,
                      checks: ( [ (.statusCheckRollup // [])[]
                                  | (.conclusion // .state // "") ]
                                | if any(. == "FAILURE" or . == "TIMED_OUT" or . == "ERROR")
                                  then "failing" else "ok" end ) } ]' \
-            > .cve-fix-context/open-fix-prs.json
+            "$RUNNER_TEMP/raw-fix-prs.json" > .cve-fix-context/open-fix-prs.json
           issue_count=$(jq 'length' .cve-fix-context/open-issues.json)
           echo "::notice::Found $issue_count open cve-labeled issue(s) to consider"
           echo "issue_count=$issue_count" >> "$GITHUB_OUTPUT"
@@ -1413,6 +1426,12 @@ jobs:
             closing reference wherever it appears, so writing one in a sentence that
             explains why you did *not* fix an issue would close it on merge. Write the
             bare `#<number>`, or "left for a maintainer".
+
+            **`Closes #<N>` is the only closing form allowed.** GitHub also acts on
+            `Closes owner/repo#<N>`, `Closes GH-<N>` and `Closes <issue URL>`, but the
+            workflow's own checks read `#<N>` only — so those forms would close an issue
+            without any of the checks that protect it. `cve-fix-pr-open` refuses a body
+            that uses one.
 
             ## PROCEED.md structure (when you decide to open a PR)
 

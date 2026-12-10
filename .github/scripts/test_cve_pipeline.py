@@ -737,6 +737,24 @@ class CheckPrBodyTest(unittest.TestCase):
         errors, _ = self.check('Closes #10\n', self.backlog_with(10, True))
         self.assertEqual(errors, [])
 
+    def test_a_cross_repo_or_url_closing_reference_is_refused(self):
+        # GitHub acts on all of these; `Closes #<N>` is the only form this file reads.
+        # Without the check they would close a `closes: false` issue unseen -- the one
+        # combination that makes the whole PR-body check a rubber stamp.
+        for form in ('Closes broadinstitute/viral-ngs#10',
+                     'Closes https://github.com/broadinstitute/viral-ngs/issues/10',
+                     'Closes GH-10'):
+            with self.subTest(form=form):
+                errors, _ = self.check(form + '\n', self.backlog_with(10, False,
+                                                                     nonos=['openssl']))
+                self.assertEqual(len(errors), 1)
+                self.assertIn('Write `Closes #<N>`', errors[0])
+
+    def test_an_issue_url_in_prose_is_not_a_closing_reference(self):
+        errors, _ = self.check('Closes #10\n\nContext: '
+                               'https://github.com/x/y/issues/9 explains it.\n')
+        self.assertEqual(errors, [])
+
     def test_closing_something_that_is_not_an_open_cve_issue_is_refused(self):
         # The `fixes #1192` case: a closing keyword in prose closes a real issue on merge.
         errors, _ = self.check('Closes #10\n\nWe did not fix #1192; fixes #1192 later.\n')

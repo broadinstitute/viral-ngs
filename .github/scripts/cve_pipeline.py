@@ -122,6 +122,15 @@ def tracking_issue(advisory_id, issues):
 GATE_SEVERITIES = ('HIGH', 'CRITICAL')
 # Stands in for a finding Trivy gave no PkgName. Never passed to apt.
 UNNAMED = '(unnamed package)'
+# GitHub also closes on `Closes owner/repo#10`, `Closes GH-10` and `Closes <issue URL>`.
+# The template mandates `Closes #<N>` and every reader here parses only that, so these
+# forms are invisible to us and live on GitHub -- the one combination that turns the PR
+# body check into a rubber stamp. They are refused outright rather than parsed: one
+# canonical form is the thing that makes the check meaningful.
+NONCANONICAL_CLOSE = re.compile(
+    r'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?[ \t]+'
+    r'(GH-\d+|[A-Za-z0-9._-]+/[A-Za-z0-9._-]+#\d+|https?://\S*?/issues/\d+)',
+    re.IGNORECASE)
 
 
 def at_gate_severity(vuln):
@@ -455,6 +464,10 @@ def check_pr_body(pr_body, backlog_json, issues, out=sys.stdout):
     """
     errors = []
     open_numbers = {i['number'] for i in issues}
+    for form in dict.fromkeys(NONCANONICAL_CLOSE.findall(_lf(pr_body))):
+        errors.append(f'the body uses the closing reference "{form}". GitHub acts on that '
+                      f'form, but every check here reads `Closes #<N>` only, so it would '
+                      f'close the issue unchecked. Write `Closes #<N>`.')
     closes = [int(n) for n in dict.fromkeys(CLOSING_REF.findall(_lf(pr_body)))]
     partial = sorted(partial_refs(pr_body))
 
