@@ -154,5 +154,5 @@ When triaging a CVE:
 | `.github/workflows/docker.yml` | Build-time scanning (SARIF + JSON), amd64 + native arm64 |
 | `.github/workflows/container-scan.yml` | Daily scheduled scanning, Claude triage, apt probe, issue state, auto-fix PR |
 | `.github/scripts/probe-conda-availability.py` | Pre-agent conda-forge/bioconda availability + reverse-constraint probe |
-| `.github/scripts/cve_pipeline.py` | Advisory-ID decisions: `new-ids`, `backlog` (waiting/actionable), `supersedes`, `names`, `pr-title` |
+| `.github/scripts/cve_pipeline.py` | Advisory-ID decisions: `new-ids`, `backlog` (waiting/actionable), `supersedes`, `check-pr-body` (the write-token job's veto), `names`, `pr-title` |
 | `vulnerability-mitigation-status.md` | Local-only tracking doc (not committed) |

@@ -77,7 +77,14 @@ CLOSING_REF = re.compile(r'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?[ \t]+#(
 PARTIAL_SECTION = re.compile(r'^[ \t]*#{1,6}[ \t]+Still open after this[ \t]*$(.*?)'
                              r'(?=^[ \t]*#{1,6}[ \t]+\S|\Z)',
                              re.IGNORECASE | re.MULTILINE | re.DOTALL)
-ISSUE_REF = re.compile(r'#(\d+)\b')
+# Anything that looks like the heading but is not it: `## Still open after this PR`,
+# `**Still open after this**`, `## Still open after this:`. A near miss parses to no
+# coverage at all, and that fails open.
+NEAR_PARTIAL_HEADING = re.compile(r'^.*still open after this.*$', re.IGNORECASE | re.MULTILINE)
+# Line-anchored: the first reference on a list item is the issue the entry is about.
+# Reading every `#N` in the section turned "none (#10 is cleared)" and "#7 - conda
+# remains; see PR #1150" into refusals of the whole proposal.
+ISSUE_REF = re.compile(r'^[ \t]*[-*+]?[ \t]*#(\d+)\b', re.MULTILINE)
 # The triage job titles issues "[<ID>] <package>: <description>". Maven packages contain
 # ':' themselves, so the package ends at the first ': '.
 ISSUE_TITLE = re.compile(r'^\[[^\]]+\]\s*(.+?):\s')
@@ -129,7 +136,8 @@ UNNAMED = '(unnamed package)'
 # canonical form is the thing that makes the check meaningful.
 NONCANONICAL_CLOSE = re.compile(
     r'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?[ \t]+'
-    r'(GH-\d+|[A-Za-z0-9._-]+/[A-Za-z0-9._-]+#\d+|https?://\S*?/issues/\d+)',
+    r'(GH-\d+|[A-Za-z0-9._-]+/[A-Za-z0-9._-]+#\d+|<?https?://\S*?/issues/\d+>?'
+    r'|\[[^\]]*\]\([^)]*\)|www\.\S*?/issues/\d+)',
     re.IGNORECASE)
 
 
@@ -265,8 +273,8 @@ def backlog(issues, report, published=None, out=sys.stdout):
         os_matched = [vuln for is_os, vuln in matched if is_os]
         nonos = []
         for vuln in (v for is_os, v in matched if not is_os):
-            name = vuln.get('PkgName') or ''
-            if name and name not in nonos:
+            name = vuln.get('PkgName') or UNNAMED
+            if name not in nonos:
                 nonos.append(name)
         if not os_matched:
             continue
@@ -386,17 +394,27 @@ def partial_refs(body):
     return refs
 
 
-def superseded_prs(new_number, new_body, open_prs, out=sys.stdout, open_issues=None):
+def superseded_prs(new_number, new_body, open_prs, out=sys.stdout, open_issues=None,
+                   new_files=None):
     """Which open auto-fix PRs the new PR provably replaces.
 
-    An auto-fix PR is replaced only when the new one CLOSES every issue it covers, where
+    An auto-fix PR is replaced only when the new one covers every issue it covers, where
     covering is its `Closes` lines plus the partial fixes listed under `Still open after
-    this`. Both halves of that matter:
-      - counting partial fixes, because an issue can now be fixed without being closed,
-        so closures alone would call a PR obsolete while it held the only fix for one;
-      - requiring a closure on the new side, because two PRs can fix *different parts* of
-        one issue and the issue number does not say which part. A partial fix is retired
-        only by a PR that finishes the job. The workflow used to assume that, because the prompt tells the agent to cover an
+    this`. Counting the partial fixes matters because an issue can now be fixed without
+    being closed, so closures alone would call a PR obsolete while it held the only fix
+    for one.
+
+    A CLOSURE on the old side must be matched by a closure on the new side. A PARTIAL on
+    the old side may be matched by a partial on the new side, but only with evidence:
+    `new_files` must contain every file the old PR touched. Two PRs can fix *different
+    parts* of one issue -- the conda copy and the Ubuntu copy -- and the issue number
+    does not say which part, so without that check the newer PR would retire the only
+    fix for the other half. Comparing the files they change is something we can verify
+    rather than take on trust, and it is exactly right for the case this exists for: two
+    REBUILD_EPOCH bumps touching the same line of the same Dockerfile.
+
+    Without `new_files`, a partial is retired only by a full closure -- correct, but it
+    deadlocks the epoch case, where no PR may ever close the issue. The workflow used to assume that, because the prompt tells the agent to cover an
     open PR's issues too -- but that is an instruction to a model, not a guarantee. Two
     runs can produce overlapping-but-incomparable sets (the agent judges one issue
     unfixable today), and telling a maintainer their PR is superseded when it is not
@@ -414,6 +432,7 @@ def superseded_prs(new_number, new_body, open_prs, out=sys.stdout, open_issues=N
     an obsolete PR open for good.
     """
     new_closes = {int(n) for n in CLOSING_REF.findall(_lf(new_body))}
+    new_partial = partial_refs(new_body)
     replaced = []
     for pr in sorted(open_prs, key=lambda p: p.get('number', 0)):
         number = pr.get('number')
@@ -440,17 +459,33 @@ def superseded_prs(new_number, new_body, open_prs, out=sys.stdout, open_issues=N
                     continue
                 print(f'  #{number} also closes {sorted(stale)}, already closed; '
                       f'not counted against #{new_number}', file=out)
-        if closes and closes <= new_closes:
+        if not closes:
+            continue
+        old_partial = partial_refs(pr.get('body')) & closes
+        old_closes = closes - old_partial
+        missing = sorted(old_closes - new_closes)
+        covered = not missing
+        if covered and old_partial:
+            # Partial-for-partial, so prove the new PR does at least what this one did.
+            uncovered = sorted(old_partial - (new_closes | new_partial))
+            old_files = {f for f in (pr.get('files') or []) if isinstance(f, str)}
+            if uncovered:
+                covered, missing = False, uncovered
+            elif not old_partial <= new_closes:
+                if new_files is None or not old_files or not old_files <= set(new_files):
+                    covered = False
+                    missing = [f'{sorted(old_partial)} (fixed in part here; '
+                               f'#{new_number} does not change every file this does)']
+        if covered:
             replaced.append(number)
-            print(f'  #{number} closes {sorted(closes)}: superseded by #{new_number}', file=out)
+            print(f'  #{number} covers {sorted(closes)}: superseded by #{new_number}', file=out)
         else:
-            missing = sorted(closes - new_closes) or ['nothing it names']
-            print(f'  #{number} closes {sorted(closes)}: NOT superseded, '
-                  f'#{new_number} leaves {missing}', file=out)
+            print(f'  #{number} covers {sorted(closes)}: NOT superseded, '
+                  f'#{new_number} leaves {missing or ["nothing it names"]}', file=out)
     return replaced
 
 
-def check_pr_body(pr_body, backlog_json, issues, out=sys.stdout):
+def check_pr_body(pr_body, backlog_json, issues, out=sys.stdout, risk_accepted=False):
     """Reasons the agent's PR body must not be opened as a PR, as a list of strings.
 
     The prompt tells the agent which issues it may close, but a prompt is a request, not
@@ -479,7 +514,8 @@ def check_pr_body(pr_body, backlog_json, issues, out=sys.stdout):
     for number in closes:
         if number not in open_numbers:
             errors.append(f'the body closes #{number}, which is not an open cve issue. '
-                          f'A closing keyword here closes it on merge.')
+                          f'If it is open, a closing keyword here closes it on merge; if '
+                          f'it is already closed, say so without the keyword.')
             continue
         key, entry = entries.get(number, (None, None))
         if key == 'actionable' and entry.get('closes') is False:
@@ -487,11 +523,23 @@ def check_pr_body(pr_body, backlog_json, issues, out=sys.stdout):
             errors.append(f'the body closes #{number}, but the backlog says closes=false: '
                           f'{left} survives this fix. Closing it buries that advisory -- '
                           f'reference it as a bare #{number} under "Still open after this".')
-        elif key == 'waiting':
-            annotate(out, 'warning',
-                     f'The body closes #{number}, which the backlog lists as waiting on the '
-                     f'Ubuntu archive. That is only right if this PR accepts the risk (a '
-                     f'scoped .trivyignore.yaml entry); a human must confirm it on review.')
+        elif key == 'waiting' and not risk_accepted:
+            # A `waiting` issue has a live Ubuntu finding with a published fix the archive
+            # has not got. The only honest way to close it is to accept the risk, which
+            # means changing .trivyignore.yaml -- so require that, rather than warning
+            # into a run log no reviewer reads.
+            errors.append(f'the body closes #{number}, which the backlog lists as waiting '
+                          f'on the Ubuntu archive, and this PR changes no .trivyignore.yaml. '
+                          f'Its Ubuntu finding is still live; closing it buries the advisory.')
+
+    # A near miss on the heading parses to NO coverage, which fails open: the PR's
+    # half-fixes go unrecorded and a later PR retires it with "nothing to salvage".
+    if not PARTIAL_SECTION.search(_lf(pr_body)):
+        for line in NEAR_PARTIAL_HEADING.findall(_lf(pr_body)):
+            errors.append(f'the line {line.strip()!r} looks like the "Still open after '
+                          f'this" heading but is not it, so nothing under it is read as '
+                          f'coverage. Write it as `## Still open after this`.')
+            break
 
     for number in partial:
         if number not in open_numbers:
@@ -560,6 +608,10 @@ def rejection_reason(agent_title, advisory_ids):
         return f'it contains disallowed characters {"".join(disallowed)!r}'
     if '://' in title:
         return 'it contains a URL'
+    if CLOSING_REF.search(title) or NONCANONICAL_CLOSE.search(title):
+        # The title becomes the commit message, and GitHub acts on closing keywords in
+        # commit messages merged to the default branch -- around every check on the body.
+        return 'it contains an issue-closing reference'
     missing = [a for a in advisory_ids if not mentions(title, a)]
     if missing:
         return f'it does not name {", ".join(missing)}'
@@ -627,12 +679,16 @@ def main(argv=None):
     p.add_argument('--open-issues-json', required=True,
                    help='open cve issues: [{number, ...}]; already-closed ones are not '
                         'counted as work an older PR still carries')
+    p.add_argument('--new-files', help='file listing the paths the new PR changes, one '
+                                       'per line; lets a partial fix retire a partial fix')
     p.add_argument('--out', required=True, help='written with the PR numbers, one per line')
     p = commands.add_parser('check-pr-body', help="refuse the agent's PR body if it closes "
                                                    'an issue it must not')
     p.add_argument('--pr-body', required=True)
     p.add_argument('--backlog-json', help='backlog.json; omitted if the probe did not run')
     p.add_argument('--issues-json', required=True, help='open cve issues: [{number, ...}]')
+    p.add_argument('--risk-accepted', action='store_true',
+                   help='this PR changes .trivyignore.yaml, so it may close a waiting issue')
     p = commands.add_parser('names', help='exit 0 if --text names --id as a whole ID')
     p.add_argument('--id', required=True, dest='advisory_id')
     p.add_argument('--text', required=True)
@@ -657,7 +713,8 @@ def main(argv=None):
         else:
             annotate(sys.stdout, 'warning',
                      'No backlog.json: the closes=false rule cannot be checked this run')
-        return 1 if check_pr_body(body, backlog_json, issues, sys.stdout) else 0
+        return 1 if check_pr_body(body, backlog_json, issues, sys.stdout,
+                                  risk_accepted=args.risk_accepted) else 0
     if args.command == 'supersedes':
         with open(args.new_body) as f:
             new_body = f.read()
@@ -665,8 +722,12 @@ def main(argv=None):
             open_prs = json.load(f)
         with open(args.open_issues_json) as f:
             open_issues = {i['number'] for i in json.load(f)}
+        new_files = None
+        if args.new_files:
+            with open(args.new_files) as f:
+                new_files = [line.strip() for line in f if line.strip()]
         replaced = superseded_prs(args.new_pr, new_body, open_prs, sys.stdout,
-                                  open_issues=open_issues)
+                                  open_issues=open_issues, new_files=new_files)
         annotate(sys.stdout, 'notice',
                  f'{len(replaced)} open auto-fix PR(s) superseded by #{args.new_pr}')
         with open(args.out, 'w') as f:

@@ -970,6 +970,13 @@ jobs:
           #   - failing checks mean a same-set PR is stuck, not done. An equal `Closes`
           #     set does not mean an equal fix: an epoch PR cannot be retried (docker.yml
           #     caches per branch), only replaced with a new epoch value.
+          # The jq below drops `scan-containers` from the rollup. That is docker.yml's
+          # CVE gate: it fails on ANY outstanding fixable finding, so it is red across
+          # the whole repo whenever one CVE waits upstream -- the accepted steady state,
+          # and nothing to do with whether this PR's own fix works. Counting it made
+          # every same-set PR look stuck, so the agent replaced it every day, each
+          # replacement a fresh branch and a full 12-image build.
+          #
           # Soft: the rollup needs checks/statuses read, and if that ever comes back
           # empty-handed the right outcome is an agent that treats every open PR as
           # `checks: "ok"` -- conservative, it skips a same-set PR -- not a job that dies
@@ -988,6 +995,7 @@ jobs:
                   | select([.labels[].name] | index("superseded") | not)
                   | {number, title, headRefName, body,
                      checks: ( [ (.statusCheckRollup // [])[]
+                                 | select((.name // .context // "") != "scan-containers")
                                  | (.conclusion // .state // "") ]
                                | if any(. == "FAILURE" or . == "TIMED_OUT" or . == "ERROR")
                                  then "failing" else "ok" end ) } ]' \
@@ -1146,9 +1154,11 @@ jobs:
                refetch fix this?"**, for findings that are Ubuntu packages. Computed by
                asking `apt-cache policy` inside the image the baseimage builds FROM,
                which is where the real `apt-get upgrade` runs.
-               The two lists are **disjoint**: an issue with any Ubuntu finding appears
-               in at most one of them. An issue with *no* Ubuntu finding is in neither —
-               the file has nothing to say about it, which is not a reason to leave it.
+               The two lists are **disjoint**: an issue with a HIGH/CRITICAL Ubuntu
+               finding appears in at most one of them. An issue in neither has no such
+               finding — no Ubuntu finding at all, or only MEDIUM ones, which the CI gate
+               ignores. The file has nothing to say about it, which is not a reason to
+               leave it.
                  - `actionable` — every Ubuntu package this issue names already has a
                    new enough candidate in the archive. These, and only these, may be
                    fixed by fix shape (d), a `REBUILD_EPOCH` bump. One bump fixes all of
@@ -1170,8 +1180,9 @@ jobs:
                    issue.** `false` means `unfixed` or `nonos` is non-empty: part of the
                    issue survives your fix. See "Closing issues" below. Do not compute
                    this yourself; read it.
-               If this file is absent the probe failed: treat every os-package issue as
-               `waiting` and propose no epoch bump.
+               `probe_ok` says whether the archive was actually asked this run. If it is
+               `false`, or the file is absent altogether, treat every os-package issue as
+               `waiting` and propose no epoch bump: nothing was verified.
 
             ## Maintainer guidance in issue comments
 
@@ -1373,12 +1384,14 @@ jobs:
               the fixes you *can* make would be blocked behind it, which is the stall this
               prompt exists to prevent. Note the open PR in "Not assessed".
 
-            After your PR is opened, the workflow labels any open auto-fix PR whose
-            coverage yours contains — coverage being its `Closes` lines *plus* its "Still
-            open after this" entries, since a partly-fixed issue is real work that lives
-            only in that PR. It will not touch one that covers an issue you left out, so
-            an honest "Not assessed" costs nothing and a padded `Closes` list is actively
-            harmful.
+            After your PR is opened, the workflow labels an open auto-fix PR
+            `superseded` only when yours **closes** every issue it covers — coverage
+            being its `Closes` lines *plus* its "Still open after this" entries, since a
+            partly-fixed issue is real work that lives only in that PR. (One exception:
+            if yours leaves the same issue part-fixed, it still counts, but only when
+            your PR changes every file that one does.) It will not touch a PR that covers
+            an issue you left out, so an honest "Not assessed" costs nothing and a padded
+            `Closes` list is actively harmful.
 
             This matters most for `REBUILD_EPOCH`. A bump refetches **everything the
             archive has published**, not only the packages your issues name — so a later
@@ -1405,9 +1418,7 @@ jobs:
             again, plus a red X on every unrelated PR.
 
             So, for an issue listed under `actionable` in `backlog.json`: **write
-            `Closes #<N>` only when its `closes` field is `true`.** (A `waiting` entry has
-            no `closes` field; you are not fixing those today, so the question does not
-            arise unless you are accepting the risk with shape (c).) When it is `false`, the issue has a remainder your
+            `Closes #<N>` only when its `closes` field is `true`.** When it is `false`, the issue has a remainder your
             fix cannot clear (`unfixed` — Ubuntu has published nothing; or `nonos` — a
             conda/pip copy a rebuild does not touch). Fix the Ubuntu half anyway, reference
             the issue as a bare `#<N>`, and list it under "Still open after this". The next
@@ -1417,9 +1428,16 @@ jobs:
             was `nonos`. Either way that only works if the issue is still open.
 
             An issue that is in **neither** list has no `closes` field, because the file
-            has nothing to say about it — it has no Ubuntu finding at all. That is not a
+            has nothing to say about it — no HIGH/CRITICAL Ubuntu finding. That is not a
             reason to withhold `Closes`: if your fix clears every finding on it, close it
             as usual. The flag governs only the issues the backlog classified.
+
+            A `waiting` issue has no `closes` field either, and you must **not** close one
+            — its Ubuntu finding is live and a refetch has not reached it. The single
+            exception is shape (c): if you are accepting the risk in `.trivyignore.yaml`,
+            closing it is honest, and `cve-fix-pr-open` checks that the file really
+            changed before it lets the PR through. You may still pin the conda half of a
+            `waiting` issue; just reference it as a bare `#<N>`.
 
             **Never write `closes`, `fixes` or `resolves` followed by an issue number
             anywhere outside the `## Closes` block.** GitHub treats any of them as a
@@ -1452,9 +1470,12 @@ jobs:
 
             ## Still open after this
 
-            <One line per issue you fixed only in part: `#<N> — <what is left>`, taken
-            from that entry's `unfixed` / `nonos`. Write "none" if every issue you touched
-            is fully cleared. These issues get a `#<N>` reference above, not a `Closes`.>
+            <One line per issue you fixed only in part, each STARTING with its number:
+            `#<N> — <what is left>`. For an `actionable` entry that is its `unfixed` /
+            `nonos`; for a `waiting` one whose conda half you pinned it is the Ubuntu
+            `packages`. Write "none" if every issue you touched is fully cleared. Only
+            the number a line starts with is read, so prose after it is free. These
+            issues get a `#<N>` reference above, not a `Closes`.>
 
             ## Supersedes
 
@@ -1835,10 +1856,14 @@ jobs:
             echo "::error::More than 1000 open cve issues; cannot check the PR body"
             exit 1
           fi
+          risk=()
+          if git diff --cached --name-only | grep -qx '.trivyignore.yaml'; then
+            risk=(--risk-accepted)
+          fi
           python3 .github/scripts/cve_pipeline.py check-pr-body \
             --pr-body "$RUNNER_TEMP/proposal/PROCEED.md" \
             --backlog-json "$RUNNER_TEMP/backlog/backlog.json" \
-            --issues-json "$RUNNER_TEMP/open-cve-issues.json"
+            --issues-json "$RUNNER_TEMP/open-cve-issues.json" "${risk[@]}"
 
       - name: Open auto-fix PR
         id: open-pr
@@ -1895,8 +1920,15 @@ jobs:
           ensure_label superseded D4C5F9 "Replaced by a newer auto-fix PR"
           # --limit must not be smaller than the agent's own listing below, or a PR it
           # was shown and replaced is one this step cannot see, so it stays open forever.
+          # `files` lets a PR that fixes an issue in part retire another that does the
+          # same, but only when this PR changes every file that one does. Without it a
+          # partial is retired only by a full closure, which the closes=false rule
+          # forbids -- so two epoch PRs for one mixed issue could never be reconciled.
           gh pr list --repo "$GITHUB_REPOSITORY" --label cve-fix --state open \
-            --limit 200 --json number,body,headRefName > "$RUNNER_TEMP/open-fix-prs.json"
+            --limit 200 --json number,body,headRefName,files \
+          | jq '[ .[] | .files = [ (.files // [])[] | .path ] ]' \
+            > "$RUNNER_TEMP/open-fix-prs.json"
+          git diff --name-only HEAD~1 HEAD > "$RUNNER_TEMP/new-files.txt"
           # Which of them this PR *provably* replaces: every issue they cover is covered
           # here too, their number is lower, and their branch is one we created. Coverage
           # is closures plus "Still open after this" entries -- an issue can be fixed in
@@ -1914,14 +1946,18 @@ jobs:
           # A truncated list reads as "those issues are closed", which discounts them from
           # the older PR's coverage and marks it superseded on a false premise. Skip the
           # discounting entirely rather than get it wrong.
+          # Drop the argument entirely on truncation. Passing an empty list would make
+          # every issue look closed, so every old PR's coverage would be discounted to
+          # nothing and none would ever be superseded -- the opposite of what this says.
           open_issues=(--open-issues-json "$RUNNER_TEMP/open-cve-issues.json")
           if [ "$(jq 'length' "$RUNNER_TEMP/open-cve-issues.json")" -ge 1000 ]; then
             echo "::warning::More than 1000 open cve issues; not discounting closed ones"
-            jq -n '[]' > "$RUNNER_TEMP/open-cve-issues.json"
+            open_issues=()
           fi
           python3 .github/scripts/cve_pipeline.py supersedes \
             --new-pr "$NEW_PR" --new-body "$RUNNER_TEMP/proposal/PROCEED.md" \
             --open-prs-json "$RUNNER_TEMP/open-fix-prs.json" \
+            --new-files "$RUNNER_TEMP/new-files.txt" \
             "${open_issues[@]}" \
             --out "$RUNNER_TEMP/superseded.txt"
           while read -r old; do

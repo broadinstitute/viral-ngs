@@ -715,10 +715,11 @@ class CheckPrBodyTest(unittest.TestCase):
 
     ISSUES = [{'number': 10}, {'number': 11}, {'number': 12}]
 
-    def check(self, body, backlog_json=None):
+    def check(self, body, backlog_json=None, risk_accepted=False):
         out = io.StringIO()
         with mock.patch.dict(os.environ, {'GITHUB_ACTIONS': 'true'}):
-            errors = cp.check_pr_body(body, backlog_json, self.ISSUES, out)
+            errors = cp.check_pr_body(body, backlog_json, self.ISSUES, out,
+                                      risk_accepted=risk_accepted)
         return errors, out.getvalue()
 
     def backlog_with(self, number, closes, unfixed=(), nonos=()):
@@ -773,12 +774,32 @@ class CheckPrBodyTest(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn('cannot be both', errors[0])
 
-    def test_closing_a_waiting_issue_warns_but_does_not_refuse(self):
-        # Legitimate via a scoped .trivyignore.yaml entry, which a human reviews.
+    def test_closing_a_waiting_issue_needs_the_risk_accepted_in_writing(self):
+        # A waiting issue has a live Ubuntu finding with a published fix. The only honest
+        # way to close it is to accept the risk, which means touching .trivyignore.yaml.
         backlog_json = {'actionable': [], 'waiting': [{'number': 11}]}
-        errors, log = self.check('Closes #11\n', backlog_json)
+        errors, _ = self.check('Closes #11\n', backlog_json)
+        self.assertEqual(len(errors), 1)
+        self.assertIn('.trivyignore.yaml', errors[0])
+        errors, _ = self.check('Closes #11\n', backlog_json, risk_accepted=True)
         self.assertEqual(errors, [])
-        self.assertIn('::warning::', log)
+
+    def test_a_near_miss_on_the_partial_heading_is_refused(self):
+        # It parses to no coverage at all, so a later PR retires this one as obsolete
+        # while it holds the only half-fix. Failing open is the wrong direction.
+        errors, _ = self.check('Closes #10\n\n## Still open after this PR\n\n#11 — x\n')
+        self.assertEqual(len(errors), 1)
+        self.assertIn('looks like', errors[0])
+
+    def test_prose_in_the_partial_section_is_not_read_as_coverage(self):
+        # "none (#10 is cleared)" and a trailing "see PR #1150" used to refuse the whole
+        # proposal. Only the reference a list item starts with is the issue it is about.
+        errors, _ = self.check('Closes #10\n\n## Still open after this\n\n'
+                               'none (#10 and #11 are fully cleared)\n')
+        self.assertEqual(errors, [])
+        errors, _ = self.check('Closes #10\n\n## Still open after this\n\n'
+                               '- #11 — conda openssl remains; see PR #1150\n')
+        self.assertEqual(errors, [])
 
     def test_a_clean_body_passes_with_no_backlog_at_all(self):
         errors, log = self.check('Closes #10\nCloses #11\n')
