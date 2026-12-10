@@ -3,7 +3,7 @@
 #
 # This provides:
 # - All core bioinformatics tools (from core image)
-# - Classification: Kraken2, Krona, BLAST, LAST, BMTagger, geNomad
+# - Classification and viral QC: Kraken2, Krona, BLAST, LAST, BMTagger, geNomad, CheckV
 # - K-mer tools: KMC, KMA
 # - Pseudoalignment: kallisto (kb-python)
 #
@@ -43,7 +43,8 @@ RUN pip install --no-cache-dir . && \
 # Verify installation
 RUN python -c "from viral_ngs import read_utils, illumina; print('Core modules OK')" && \
     python -c "from viral_ngs import metagenomics, taxon_filter, kmer_utils; print('Classify command modules OK')" && \
-    python -c "from viral_ngs.classify import blast, bmtagger, genomad, kallisto, kraken2, krona, kma, kmc, last, virnucpro; print('Classify tools OK')"
+    python -c "from viral_ngs.classify import blast, bmtagger, checkv, genomad, kallisto, kraken2, krona, kma, kmc, last, virnucpro; print('Classify tools OK')" && \
+    checkv --version
 
 # Clean up
 RUN rm -rf /tmp/requirements /tmp/install-conda-deps.sh

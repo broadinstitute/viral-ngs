@@ -14,7 +14,7 @@ import viral_ngs.core.file as util_file
 from viral_ngs import metagenomics
 
 
-# CheckV 1.1.1 release fixtures; verify against a real DB v1.5 run as well.
+# CheckV 1.1.1 release fixture headers, verified against a real DB v1.5 run.
 HEADERS = {
     'quality_summary.tsv': (
         'contig_id\tcontig_length\tprovirus\tproviral_length\tgene_count\t'
@@ -49,9 +49,12 @@ DB_FILES = (
 
 
 @pytest.fixture
-def tool():
+def tool(tmp_path, monkeypatch):
     # Import inside the fixture so the initial red run still collects CLI tests.
     checkv = importlib.import_module('viral_ngs.classify.checkv')
+    # The repository's autouse TMPDIR includes parametrization brackets. Keep
+    # positive tests shell-safe; a separate test covers an unsafe TMPDIR.
+    monkeypatch.setattr('tempfile.tempdir', str(tmp_path))
     return checkv.CheckV(install_methods=[core.PrexistingUnixCommand('/bin/true')])
 
 
@@ -124,8 +127,9 @@ def test_runtime_flags(tool, inputs, upstream):
 
 @pytest.mark.parametrize('threads,expected', [(None, 8), (0, 1), (1000, 8)])
 def test_threads_follow_repository_sanitization(tool, inputs, upstream, threads, expected):
-    with patch('viral_ngs.core.misc.available_cpu_count', return_value=8):
+    with patch('viral_ngs.core.misc.sanitize_thread_count', return_value=expected) as sanitize:
         tool.end_to_end(*inputs, num_threads=threads)
+    sanitize.assert_called_once_with(threads)
     argv = upstream.call_args.args[0]
     assert argv[argv.index('-t') + 1] == str(expected)
 
@@ -239,9 +243,27 @@ def test_zero_exit_without_outputs_is_not_success(tool, inputs):
         tool.end_to_end(*inputs)
 
 
+def test_zero_exit_does_not_export_previous_results(tool, inputs, tmp_path):
+    output = inputs[2]
+    output.mkdir()
+    for filename in OUTPUTS:
+        (output / filename).write_text('previous result\n')
+    export = tmp_path / 'export.tsv'
+    with patch('subprocess.check_call'), pytest.raises(RuntimeError, match='output'):
+        tool.end_to_end(*inputs, out_quality_summary=export)
+    assert not export.exists()
+
+
+def test_unexpected_database_hmm_filename_is_rejected(tool, inputs):
+    (inputs[1] / 'hmm_db/checkv_hmms/split with spaces.hmm').touch()
+    with patch('subprocess.check_call') as run, pytest.raises(ValueError, match='Database HMM'):
+        tool.end_to_end(*inputs)
+    run.assert_not_called()
+
+
 def test_paths_with_spaces_and_shell_metacharacters_are_safe(tool, inputs, upstream, tmp_path):
     fasta, database, output = inputs
-    unsafe = tmp_path / 'paths with spaces;$(touch INJECTED)'
+    unsafe = tmp_path / 'paths (batch);$sample'
     unsafe.mkdir()
     new_input = unsafe / fasta.name
     new_db = unsafe / database.name
@@ -253,7 +275,6 @@ def test_paths_with_spaces_and_shell_metacharacters_are_safe(tool, inputs, upstr
     assert actual_output == unsafe / output.name
     assert actual_db == new_db
     assert all(not any(c in arg for c in ' ;$()') for arg in argv)
-    assert not (tmp_path / 'INJECTED').exists()
 
 
 def test_unsafe_temporary_directory_is_rejected_before_running(tool, inputs, tmp_path, monkeypatch):

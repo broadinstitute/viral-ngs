@@ -1,8 +1,10 @@
 """CheckV installation checks and opt-in real database integration tests."""
+import gzip
 import os
 import pathlib
 import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -25,7 +27,7 @@ def test_checkv_external_dependencies_are_executable(command):
 
 def test_checkv_compiled_python_dependencies_import():
     subprocess.run(
-        ['python', '-c', 'import kcounter, pyrodigal_gv; print("compiled dependencies OK")'],
+        [sys.executable, '-c', 'import kcounter, pyrodigal_gv'],
         capture_output=True, text=True, check=True,
     )
 
@@ -41,7 +43,10 @@ def test_checkv_real_database_preserves_genomad_ids_and_matches_empty_schemas(tm
     from tests.unit.classify.test_checkv import HEADERS
 
     base = pathlib.Path(util_file.get_test_input_path())
-    sources = [base / 'ebola.fasta', base / 'TestOrderAndOrient/ref.influenza.fasta']
+    sources = [
+        base / 'ebola.fasta', base / 'TestOrderAndOrient/ref.influenza.fasta',
+        base / 'TestCheckV/host_flanked.fna',
+    ]
     records = [next(SeqIO.parse(path, 'fasta')) for path in sources]
     records[1].id += '|provirus_1_2341'
     records[1].description = records[1].id
@@ -58,3 +63,42 @@ def test_checkv_real_database_preserves_genomad_ids_and_matches_empty_schemas(tm
     assert {row['checkv_quality'] for row in rows} <= {
         'Complete', 'High-quality', 'Medium-quality', 'Low-quality', 'Not-determined',
     }
+    host_flanked = next(row for row in rows if row['contig_id'] == 'UHGV-0000346')
+    assert host_flanked['provirus'] == 'Yes'
+    assert 0 < int(host_flanked['proviral_length']) < len(records[2])
+    proviruses = list(SeqIO.parse(output / 'proviruses.fna', 'fasta'))
+    assert any(record.id.startswith('UHGV-0000346_') for record in proviruses)
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not os.environ.get('VIRAL_NGS_CHECKV_DB'), reason='Set VIRAL_NGS_CHECKV_DB to a prepared DB v1.5')
+def test_checkv_real_cli_handles_gzip_and_shell_unsafe_paths(tmp_path):
+    from Bio import SeqIO
+
+    import viral_ngs.core.file as util_file
+
+    unusual = tmp_path / 'paths (batch);$sample'
+    unusual.mkdir()
+    database = unusual / 'database'
+    database.symlink_to(os.environ['VIRAL_NGS_CHECKV_DB'], target_is_directory=True)
+    fasta = unusual / 'contigs.fna.gz'
+    source = pathlib.Path(util_file.get_test_input_path()) / 'TestCheckV/host_flanked.fna'
+    with gzip.open(fasta, 'wt') as handle:
+        handle.write(source.read_text())
+    output = unusual / 'results'
+    quality = unusual / 'exports' / 'quality.tsv'
+    viruses = unusual / 'exports' / 'viruses.fna'
+    proviruses = unusual / 'exports' / 'proviruses.fna'
+    subprocess.run([
+        sys.executable, '-m', 'viral_ngs.metagenomics', 'checkv',
+        *(str(path.relative_to(tmp_path)) for path in (fasta, database, output)),
+        '--threads', '1',
+        '--removeTmp', '--restart', '--quiet',
+        '--outQualitySummary', str(quality), '--outVirusesFasta', str(viruses),
+        '--outProvirusesFasta', str(proviruses),
+    ], cwd=tmp_path, check=True)
+    for exported, filename in ((quality, 'quality_summary.tsv'), (viruses, 'viruses.fna'),
+                               (proviruses, 'proviruses.fna')):
+        assert exported.read_bytes() == (output / filename).read_bytes()
+    assert not (output / 'tmp').exists()
+    assert any(record.id.startswith('UHGV-0000346_') for record in SeqIO.parse(proviruses, 'fasta'))
