@@ -74,8 +74,9 @@ RUN python -c "from viral_ngs import read_utils, illumina; print('Core command m
     python -c "from viral_ngs import interhost, intrahost, ncbi; print('Phylo command modules OK')" && \
     python -c "from viral_ngs.core import samtools, picard, bwa; print('Core tools OK')" && \
     python -c "from viral_ngs.assemble import spades, mummer, mafft; print('Assemble tools OK')" && \
-    python -c "from viral_ngs.classify import kraken2, blast, bmtagger; print('Classify tools OK')" && \
+    python -c "from viral_ngs.classify import kraken2, blast, bmtagger, checkv; print('Classify tools OK')" && \
     python -c "from viral_ngs.phylo import mafft, muscle, snpeff; print('Phylo tools OK')" && \
+    checkv --version && \
     freebayes --version
 
 # Clean up

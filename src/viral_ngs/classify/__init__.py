@@ -2,6 +2,7 @@
 
 from . import blast
 from . import bmtagger
+from . import checkv
 from . import genomad
 from . import centrifuger
 from . import kallisto

@@ -39,6 +39,7 @@ from .classify import kraken2
 from .classify import krona
 from .classify import centrifuger
 from .classify import kallisto
+from .classify import checkv
 from .classify import genomad
 from .classify import virnucpro
 from .classify.taxonomy import (
@@ -1652,6 +1653,50 @@ def main_genomad(in_fasta, database, out_dir, cleanup=False, restart=False,
         splits=splits,
     )
 __commands__.append(('genomad', parser_genomad))
+
+
+def parser_checkv(parser=argparse.ArgumentParser()):
+    parser.add_argument('in_fasta', help='Viral contigs in FASTA or gzip-compressed FASTA format.')
+    parser.add_argument('database', help='Prepared CheckV database directory, including its DIAMOND index.')
+    parser.add_argument('out_dir', help='Output directory for all CheckV results.')
+    parser.add_argument('--outQualitySummary', dest='out_quality_summary', help='Copy quality_summary.tsv to this path.')
+    parser.add_argument('--outVirusesFasta', dest='out_viruses_fasta', help='Copy untrimmed viruses.fna to this path (not a quality filter).')
+    parser.add_argument('--outProvirusesFasta', dest='out_proviruses_fasta', help='Copy host-trimmed proviruses.fna to this path.')
+    parser.add_argument('--trimming', choices=('default', 'conservative', 'aggressive'), default='default',
+                        help='Host-region trimming sensitivity (default: %(default)s).')
+    parser.add_argument('--removeTmp', '--remove-tmp', dest='remove_tmp', action='store_true',
+                        help='Delete CheckV intermediate files after successful execution.')
+    parser.add_argument('--restart', action='store_true', help='Recompute existing intermediate files instead of resuming.')
+    parser.add_argument('--quiet', action='store_true', help='Suppress CheckV logging messages.')
+    cmd.common_args(parser, (('threads', None), ('loglevel', None), ('version', None), ('tmp_dir', None)))
+    cmd.attach_main(parser, main_checkv, split_args=True)
+    return parser
+
+
+def main_checkv(in_fasta, database, out_dir, threads=None, trimming='default',
+                remove_tmp=False, restart=False, quiet=False, out_quality_summary=None,
+                out_viruses_fasta=None, out_proviruses_fasta=None):
+    '''Assess completeness and microbial-host contamination of viral contigs with CheckV.
+
+    Use geNomad first to identify viral contigs. Contamination trimming detects
+    microbial host regions, not eukaryotic-host contamination. Completeness is
+    per contig: a complete segment of a segmented/multipartite genome may score
+    low. Novel viruses may receive an HMM-based lower bound or Not-determined.
+    Quality tiers describe completeness, not absence of contamination.
+
+    Supply a database indexed using the same container image; this command does
+    not rebuild or modify it. Empty FASTA produces header-only TSVs and empty
+    FASTAs. The temporary directory must have a shell-safe path.
+    '''
+    checkv.CheckV().end_to_end(
+        in_fasta, database, out_dir, num_threads=threads, trimming=trimming,
+        remove_tmp=remove_tmp, restart=restart, quiet=quiet,
+        out_quality_summary=out_quality_summary, out_viruses_fasta=out_viruses_fasta,
+        out_proviruses_fasta=out_proviruses_fasta,
+    )
+
+
+__commands__.append(('checkv', parser_checkv))
 
 
 def full_parser():
