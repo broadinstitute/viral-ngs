@@ -14,6 +14,7 @@ on:
 env:
   QUAY_REPO: quay.io/broadinstitute/viral-ngs
   GHCR_REPO: ghcr.io/broadinstitute/viral-ngs
+  DOCKERHUB_REPO: docker.io/broadinstitute/viral-ngs
 
 jobs:
   # Determine which paths changed to enable smart test filtering
@@ -1626,3 +1627,152 @@ jobs:
             echo "Copying $SRC -> $LATEST_DEST"
             crane copy "$SRC" "$LATEST_DEST"
           fi
+
+  # ============================================================================
+  # Copy images from GHCR to Docker Hub, then warm Google's Docker Hub mirror.
+  # Terra rewrites Docker Hub image references to mirror.gcr.io, which task VMs
+  # without an external IP (Cromwell noAddress: true) can reach through Private
+  # Google Access. Quay and GHCR images can't be pulled that way. See #1160.
+  # Only release tags and the floating main tags are pushed here: no branch
+  # tags, so there is nothing on Docker Hub to clean up.
+  # ============================================================================
+
+  deploy-to-dockerhub:
+    needs: [
+      get-version,
+      create-manifest-baseimage,
+      create-manifest-core,
+      create-manifest-assemble,
+      create-manifest-classify,
+      create-manifest-phylo,
+      create-manifest-mega,
+      all-tests-pass
+    ]
+    # always() for the same reason as deploy-to-quay above
+    if: |
+      always() &&
+      !cancelled() &&
+      needs.all-tests-pass.result == 'success' &&
+      needs.create-manifest-baseimage.result == 'success' &&
+      needs.create-manifest-core.result == 'success' &&
+      needs.create-manifest-assemble.result == 'success' &&
+      needs.create-manifest-classify.result == 'success' &&
+      needs.create-manifest-phylo.result == 'success' &&
+      needs.create-manifest-mega.result == 'success' &&
+      github.event_name == 'push' &&
+      (github.ref_type == 'tag' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - flavor: baseimage
+          - flavor: core
+          - flavor: assemble
+          - flavor: classify
+          - flavor: phylo
+          - flavor: mega
+
+    steps:
+      - name: Install crane
+        uses: imjasonh/setup-crane@v0.4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Determine tags to copy
+        id: tags
+        env:
+          FLAVOR: ${{ matrix.flavor }}
+          TAG_PREFIX: ${{ needs.get-version.outputs.image-tag-prefix }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF: ${{ github.ref }}
+        run: |
+          # mega has no suffix
+          if [[ "$FLAVOR" == "mega" ]]; then
+            SUFFIX=""
+          else
+            SUFFIX="-${FLAVOR}"
+          fi
+
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            # Release: X.Y.Z-flavor and X.Y-flavor
+            MAJOR_MINOR=$(echo "$TAG_PREFIX" | sed -E 's/^([0-9]+\.[0-9]+).*/\1/')
+            DEST_TAGS="${TAG_PREFIX}${SUFFIX} ${MAJOR_MINOR}${SUFFIX}"
+          elif [[ "$REF" == "refs/heads/main" ]]; then
+            # main: only the floating tags (latest for mega, <flavor> for the rest)
+            if [[ "$FLAVOR" == "mega" ]]; then
+              DEST_TAGS="latest"
+            else
+              DEST_TAGS="${FLAVOR}"
+            fi
+          else
+            echo "::error::deploy-to-dockerhub should only run for tags and main"
+            exit 1
+          fi
+
+          echo "src_tag=${TAG_PREFIX}${SUFFIX}" >> "$GITHUB_OUTPUT"
+          echo "dest_tags=${DEST_TAGS}" >> "$GITHUB_OUTPUT"
+          echo "Will copy ${TAG_PREFIX}${SUFFIX} -> ${DEST_TAGS}"
+
+      - name: Copy image to Docker Hub
+        env:
+          SRC_TAG: ${{ steps.tags.outputs.src_tag }}
+          DEST_TAGS: ${{ steps.tags.outputs.dest_tags }}
+        run: |
+          SRC="${GHCR_REPO}:${SRC_TAG}"
+          for TAG in $DEST_TAGS; do
+            echo "Copying $SRC -> ${DOCKERHUB_REPO}:${TAG}"
+            crane copy "$SRC" "${DOCKERHUB_REPO}:${TAG}"
+          done
+
+      # Pull each new release tag (amd64, every layer) through mirror.gcr.io so
+      # Google's Docker Hub cache holds it before the first Terra task asks for
+      # it. Pulling only the manifest would not warm the layers. On a cache miss
+      # the mirror fetches from Docker Hub under a shared Google-side quota, so
+      # 429 / quota / MANIFEST_UNKNOWN errors are retried with backoff. This
+      # never fails the job: it warns instead. mega is not used by WDLs.
+      - name: Warm mirror.gcr.io cache
+        if: matrix.flavor != 'mega' && github.ref_type == 'tag'
+        continue-on-error: true
+        timeout-minutes: 60
+        env:
+          DEST_TAGS: ${{ steps.tags.outputs.dest_tags }}
+        run: |
+          MIRROR_REPO="mirror.gcr.io/${DOCKERHUB_REPO#docker.io/}"
+          MAX_ATTEMPTS=8
+          for TAG in $DEST_TAGS; do
+            IMG="${MIRROR_REPO}:${TAG}"
+            DELAY=30
+            for ((ATTEMPT = 1; ATTEMPT <= MAX_ATTEMPTS; ATTEMPT++)); do
+              echo "Pulling $IMG (attempt $ATTEMPT/$MAX_ATTEMPTS)"
+              if crane pull --platform linux/amd64 "$IMG" "$RUNNER_TEMP/warm.tar"; then
+                echo "Warmed $IMG"
+                rm -f "$RUNNER_TEMP/warm.tar"
+                break
+              fi
+              rm -f "$RUNNER_TEMP/warm.tar"
+              if (( ATTEMPT == MAX_ATTEMPTS )); then
+                echo "::warning title=mirror.gcr.io warm-up::$IMG still not served after $MAX_ATTEMPTS attempts; the first Terra pull may be slow or hit upstream quota"
+                break
+              fi
+              echo "Pull failed; retrying in ${DELAY}s"
+              sleep "$DELAY"
+              DELAY=$(( DELAY * 2 > 300 ? 300 : DELAY * 2 ))
+            done
+          done

@@ -52,7 +52,16 @@ docker pull quay.io/broadinstitute/viral-ngs:main-classify
 
 # GitHub Container Registry (alternative)
 docker pull ghcr.io/broadinstitute/viral-ngs:latest
+
+# Docker Hub (release tags and main's floating tags only)
+docker pull broadinstitute/viral-ngs:2.6.0-core
 ```
+
+Release images and the floating `latest`/`<flavor>` tags are also published to
+[Docker Hub](https://hub.docker.com/r/broadinstitute/viral-ngs). Terra rewrites
+Docker Hub references to Google's `mirror.gcr.io`, so WDL tasks that use them can
+run on VMs without an external IP (`noAddress: true`). Branch builds are not
+published there.
 
 ## Installation
 
