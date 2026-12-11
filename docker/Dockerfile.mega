@@ -19,6 +19,12 @@ LABEL org.opencontainers.image.source="https://github.com/broadinstitute/viral-n
 # Enable conda environment activation for RUN commands
 ARG MAMBA_DOCKERFILE_ACTIVATE=1
 
+# sequip's conda package does not put its perl modules on @INC, and
+# docker/scripts/fasta-trim-terminal-ambigs.pl requires them (sqp_seq.pm, sqp_utils.pm).
+# NOTE: the path is version-stamped: it must match the sequip version the solver picks
+# (requirements/assemble.txt). The perl check in "Verify installation" fails the build if not.
+ENV PERL5LIB=/opt/conda/share/sequip-0.11/lib
+
 # Copy requirements and dependency installation script
 COPY docker/requirements/baseimage.txt docker/requirements/core.txt docker/requirements/assemble.txt docker/requirements/assemble-x86.txt docker/requirements/freebayes.txt docker/requirements/classify.txt docker/requirements/classify-x86.txt docker/requirements/phylo.txt docker/requirements/phylo-x86.txt /tmp/requirements/
 COPY docker/install-conda-deps.sh /tmp/
@@ -76,6 +82,7 @@ RUN python -c "from viral_ngs import read_utils, illumina; print('Core command m
     python -c "from viral_ngs.assemble import spades, mummer, mafft; print('Assemble tools OK')" && \
     python -c "from viral_ngs.classify import kraken2, blast, bmtagger, checkv; print('Classify tools OK')" && \
     python -c "from viral_ngs.phylo import mafft, muscle, snpeff; print('Phylo tools OK')" && \
+    perl -MBio::Easel::MSA -MBio::Easel::SqFile -e 'require "sqp_seq.pm"; require "sqp_utils.pm"; print "sequip and Bio::Easel perl modules OK\n"' && \
     checkv --version && \
     freebayes --version
 
