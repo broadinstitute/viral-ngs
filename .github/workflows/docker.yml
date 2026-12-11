@@ -1711,9 +1711,15 @@ jobs:
           fi
 
           if [[ "$REF_TYPE" == "tag" ]]; then
-            # Release: X.Y.Z-flavor and X.Y-flavor
-            MAJOR_MINOR=$(echo "$TAG_PREFIX" | sed -E 's/^([0-9]+\.[0-9]+).*/\1/')
-            DEST_TAGS="${TAG_PREFIX}${SUFFIX} ${MAJOR_MINOR}${SUFFIX}"
+            # Release: X.Y.Z-flavor and X.Y-flavor. Other git tags (e.g.
+            # archive/*) are not published to Docker Hub.
+            if [[ ! "$TAG_PREFIX" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+              echo "::notice::$TAG_PREFIX is not a version tag; nothing to publish to Docker Hub"
+              DEST_TAGS=""
+            else
+              MAJOR_MINOR=$(echo "$TAG_PREFIX" | sed -E 's/^([0-9]+\.[0-9]+).*/\1/')
+              DEST_TAGS="${TAG_PREFIX}${SUFFIX} ${MAJOR_MINOR}${SUFFIX}"
+            fi
           elif [[ "$REF" == "refs/heads/main" ]]; then
             # main: only the floating tags (latest for mega, <flavor> for the rest)
             if [[ "$FLAVOR" == "mega" ]]; then
@@ -1741,38 +1747,51 @@ jobs:
             crane copy "$SRC" "${DOCKERHUB_REPO}:${TAG}"
           done
 
-      # Pull each new release tag (amd64, every layer) through mirror.gcr.io so
+      # Pull the new release tag (amd64, every layer) through mirror.gcr.io so
       # Google's Docker Hub cache holds it before the first Terra task asks for
-      # it. Pulling only the manifest would not warm the layers. On a cache miss
-      # the mirror fetches from Docker Hub under a shared Google-side quota, so
+      # it. Pulling only the manifest would not warm the layers. The X.Y tag has
+      # the same digest, so only its manifest is fetched. On a cache miss the
+      # mirror fetches from Docker Hub under a shared Google-side quota, so
       # 429 / quota / MANIFEST_UNKNOWN errors are retried with backoff. This
       # never fails the job: it warns instead. mega is not used by WDLs.
       - name: Warm mirror.gcr.io cache
-        if: matrix.flavor != 'mega' && github.ref_type == 'tag'
+        if: matrix.flavor != 'mega' && github.ref_type == 'tag' && steps.tags.outputs.dest_tags != ''
         continue-on-error: true
         timeout-minutes: 60
         env:
           DEST_TAGS: ${{ steps.tags.outputs.dest_tags }}
         run: |
           MIRROR_REPO="mirror.gcr.io/${DOCKERHUB_REPO#docker.io/}"
-          MAX_ATTEMPTS=8
-          for TAG in $DEST_TAGS; do
-            IMG="${MIRROR_REPO}:${TAG}"
-            DELAY=30
-            for ((ATTEMPT = 1; ATTEMPT <= MAX_ATTEMPTS; ATTEMPT++)); do
-              echo "Pulling $IMG (attempt $ATTEMPT/$MAX_ATTEMPTS)"
-              if crane pull --platform linux/amd64 "$IMG" "$RUNNER_TEMP/warm.tar"; then
-                echo "Warmed $IMG"
-                rm -f "$RUNNER_TEMP/warm.tar"
-                break
+          WARM_TAR="$RUNNER_TEMP/warm.tar"
+
+          # retry <description> <command...>: up to 8 attempts, backoff 30s doubling to 5 min
+          retry() {
+            local what="$1"; shift
+            local delay=30 attempt
+            for ((attempt = 1; attempt <= 8; attempt++)); do
+              echo "$what (attempt $attempt/8)"
+              if "$@"; then
+                return 0
               fi
-              rm -f "$RUNNER_TEMP/warm.tar"
-              if (( ATTEMPT == MAX_ATTEMPTS )); then
-                echo "::warning title=mirror.gcr.io warm-up::$IMG still not served after $MAX_ATTEMPTS attempts; the first Terra pull may be slow or hit upstream quota"
-                break
+              if (( attempt == 8 )); then
+                echo "::warning title=mirror.gcr.io warm-up::$what failed after 8 attempts; the first Terra pull may be slow or hit upstream quota"
+                return 0
               fi
-              echo "Pull failed; retrying in ${DELAY}s"
-              sleep "$DELAY"
-              DELAY=$(( DELAY * 2 > 300 ? 300 : DELAY * 2 ))
+              echo "Failed; retrying in ${delay}s"
+              sleep "$delay"
+              delay=$(( delay * 2 > 300 ? 300 : delay * 2 ))
             done
-          done
+          }
+
+          pull_and_discard() {
+            local rc=0
+            crane pull --platform linux/amd64 "$1" "$WARM_TAR" || rc=$?
+            rm -f "$WARM_TAR"
+            return $rc
+          }
+
+          read -r FULL_TAG MINOR_TAG <<< "$DEST_TAGS"
+          retry "Pulling ${MIRROR_REPO}:${FULL_TAG}" pull_and_discard "${MIRROR_REPO}:${FULL_TAG}"
+          if [[ -n "$MINOR_TAG" ]]; then
+            retry "Fetching manifest ${MIRROR_REPO}:${MINOR_TAG}" crane digest --platform linux/amd64 "${MIRROR_REPO}:${MINOR_TAG}"
+          fi

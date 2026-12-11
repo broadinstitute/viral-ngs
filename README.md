@@ -53,8 +53,8 @@ docker pull quay.io/broadinstitute/viral-ngs:main-classify
 # GitHub Container Registry (alternative)
 docker pull ghcr.io/broadinstitute/viral-ngs:latest
 
-# Docker Hub (release tags and main's floating tags only)
-docker pull broadinstitute/viral-ngs:2.6.0-core
+# Docker Hub (releases after 3.0.30, plus main's floating tags)
+docker pull broadinstitute/viral-ngs:core
 ```
 
 Release images and the floating `latest`/`<flavor>` tags are also published to
