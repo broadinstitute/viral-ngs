@@ -432,6 +432,7 @@ build-{assemble,classify,phylo,mega}-amd64  ←→  build-{...}-arm64  (parallel
     test-{flavor} + test-{flavor}-arm64 (ARM64 tests only on PRs with docker changes)
          ↓
     deploy-to-quay (push/tag events only)
+    deploy-to-dockerhub (version tags and main only; warms mirror.gcr.io for release tags)
 ```
 
 **Test Jobs:**
@@ -491,6 +492,7 @@ The `docs.yml` workflow builds Sphinx documentation. Key points:
 
 - **GHCR (ghcr.io)**: Primary build registry, images pushed during CI for all events including PRs
 - **Quay.io**: Production registry, images copied from GHCR after tests pass (push/tag events only)
+- **Docker Hub (docker.io)**: Copied from GHCR after tests pass, but only version tags (`X.Y.Z-flavor`, `X.Y-flavor`) and main's floating tags (`latest`, `<flavor>`); no branch tags, so no cleanup. Exists so Terra tasks can pull through `mirror.gcr.io` with no external IP (#1160). After the copy, CI pulls each new release tag (amd64, all flavors but mega) through `mirror.gcr.io` to warm Google's cache; that step only warns on failure. Needs repo secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`.
 - Feature branch images are deleted from Quay.io when the branch is deleted (`cleanup-images.yml`, which runs `.github/scripts/quay_delete_branch_tags.py`). To clean up leftovers, run that workflow by hand with the branch name; it is a dry run unless `execute` is checked. Delete Quay tags by tag, never by digest: a digest delete removes every tag on that manifest, and branch `-baseimage` builds usually share main's and the latest release's digest.
 
 ---
