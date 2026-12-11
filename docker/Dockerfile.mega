@@ -19,11 +19,13 @@ LABEL org.opencontainers.image.source="https://github.com/broadinstitute/viral-n
 # Enable conda environment activation for RUN commands
 ARG MAMBA_DOCKERFILE_ACTIVATE=1
 
-# sequip's conda package does not put its perl modules on @INC, and
-# docker/scripts/fasta-trim-terminal-ambigs.pl requires them (sqp_seq.pm, sqp_utils.pm).
-# NOTE: the path is version-stamped: it must match the sequip version the solver picks
-# (requirements/assemble.txt). The perl check in "Verify installation" fails the build if not.
-ENV PERL5LIB=/opt/conda/share/sequip-0.11/lib
+# sequip and perl-bio-easel set PERL5LIB and BIO_EASEL_SHARE_DIR in conda activate.d hooks,
+# which run only when the env is activated (the image entrypoint, or RUN with
+# MAMBA_DOCKERFILE_ACTIVATE=1). Runs that bypass the entrypoint (Google Batch/dsub, Cromwell,
+# miniwdl, docker run --entrypoint) need them set here, or fasta-trim-terminal-ambigs.pl
+# cannot find sqp_seq.pm. Both point at version-free symlinks made in the install RUN below.
+ENV PERL5LIB=/opt/conda/share/sequip-lib \
+    BIO_EASEL_SHARE_DIR=/opt/conda/share/perl-bio-easel
 
 # Copy requirements and dependency installation script
 COPY docker/requirements/baseimage.txt docker/requirements/core.txt docker/requirements/assemble.txt docker/requirements/assemble-x86.txt docker/requirements/freebayes.txt docker/requirements/classify.txt docker/requirements/classify-x86.txt docker/requirements/phylo.txt docker/requirements/phylo-x86.txt /tmp/requirements/
@@ -59,7 +61,9 @@ RUN /tmp/install-conda-deps.sh /tmp/requirements/baseimage.txt /tmp/requirements
     gem install erb --version '>=6.0.4' --no-document && \
     find /opt/conda/lib/ruby -maxdepth 4 -name 'net-imap*' -exec rm -rf {} + && \
     rm -f /opt/conda/lib/ruby/gems/*/specifications/net-imap-*.gemspec && \
-    gem install net-imap --version '>=0.6.4' --no-document
+    gem install net-imap --version '>=0.6.4' --no-document && \
+    ln -s /opt/conda/share/sequip-*/lib /opt/conda/share/sequip-lib && \
+    ln -s /opt/conda/share/perl-bio-easel-* /opt/conda/share/perl-bio-easel
 
 # Copy source code (includes all modules)
 COPY src/ /opt/viral-ngs/source/src/
@@ -82,9 +86,13 @@ RUN python -c "from viral_ngs import read_utils, illumina; print('Core command m
     python -c "from viral_ngs.assemble import spades, mummer, mafft; print('Assemble tools OK')" && \
     python -c "from viral_ngs.classify import kraken2, blast, bmtagger, checkv; print('Classify tools OK')" && \
     python -c "from viral_ngs.phylo import mafft, muscle, snpeff; print('Phylo tools OK')" && \
-    perl -MBio::Easel::MSA -MBio::Easel::SqFile -e 'require "sqp_seq.pm"; require "sqp_utils.pm"; print "sequip and Bio::Easel perl modules OK\n"' && \
     checkv --version && \
     freebayes --version
+
+# Check the perl modules with the ENV above alone. Exec form skips the activating shell, whose
+# activate.d hooks would set PERL5LIB themselves and hide a missing or stale ENV. Warnings are
+# fatal so an unset BIO_EASEL_SHARE_DIR fails too.
+RUN ["/opt/conda/bin/perl", "-e", "BEGIN { $SIG{__WARN__} = sub { die @_ } } use Bio::Easel::MSA; use Bio::Easel::SqFile; require 'sqp_seq.pm'; require 'sqp_utils.pm'; print qq(sequip and Bio::Easel perl modules OK\\n);"]
 
 # Clean up
 RUN rm -rf /tmp/requirements /tmp/install-conda-deps.sh
