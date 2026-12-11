@@ -80,7 +80,11 @@ COPY docker/install-conda-deps.sh /tmp/
 # Install baseimage dependencies (miniwdl, udocker, cloud CLIs, utilities)
 # Remove google-cloud-sdk's bundled Python — it contains vendored copies of
 # cryptography, pyOpenSSL, etc. that are older than what we install via conda.
-# Remove gcloud-crc32c — Go binary compiled with old Go stdlib (CVEs).
+# Remove gcloud-crc32c — Go binary compiled with old Go stdlib (CVEs). gcloud
+# still needs a fast CRC32C to validate sliced (parallel) and composite-object
+# downloads, so expose conda's google-crc32c C extension to it instead: gcloud
+# runs Python with -S and ignores site-packages, so link just that package into
+# gcloud's bundled third_party directory.
 # Remove gsutil's vendored urllib3 dummyserver — contains a dummy private key
 # that triggers secret-detection scanners (e.g. Trivy).
 # Remove cryptography documentation — contains example private keys that
@@ -89,6 +93,8 @@ COPY docker/install-conda-deps.sh /tmp/
 RUN /tmp/install-conda-deps.sh /tmp/requirements/baseimage.txt && \
     rm -rf /opt/conda/share/google-cloud-sdk-*/platform/bundledpythonunix && \
     rm -f /opt/conda/share/google-cloud-sdk-*/bin/gcloud-crc32c && \
+    ln -s "$(python -c 'import google_crc32c, os; print(os.path.dirname(google_crc32c.__file__))')" \
+        /opt/conda/share/google-cloud-sdk-*/lib/third_party/ && \
     rm -rf /opt/conda/share/google-cloud-sdk-*/platform/gsutil/third_party/urllib3/dummyserver && \
     rm -rf /opt/conda/lib/python3.12/site-packages/docs && \
     rm -rf /tmp/requirements /tmp/install-conda-deps.sh
@@ -110,6 +116,7 @@ RUN python --version && \
     miniwdl --version && \
     udocker --allow-root version && \
     python -c "from cryptography.hazmat.bindings._rust import _openssl; print('cryptography Rust binding OK')" && \
-    python -c "from firecloud import api as fapi; print('firecloud OK')"
+    python -c "from firecloud import api as fapi; print('firecloud OK')" && \
+    python -S -c "import glob, sys; sdk = glob.glob('/opt/conda/share/google-cloud-sdk-*')[0]; sys.path[:0] = [sdk + '/lib', sdk + '/lib/third_party']; from googlecloudsdk.command_lib.util import crc32c; assert crc32c.IS_FAST_GOOGLE_CRC32C_AVAILABLE; print('gcloud fast CRC32C OK')"
 
 CMD ["/bin/bash"]
