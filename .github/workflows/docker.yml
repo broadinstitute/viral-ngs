@@ -1678,6 +1678,12 @@ jobs:
           - flavor: mega
 
     steps:
+      - name: Checkout scripts
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
       - name: Install crane
         uses: imjasonh/setup-crane@v0.4
 
@@ -1736,16 +1742,29 @@ jobs:
           echo "dest_tags=${DEST_TAGS}" >> "$GITHUB_OUTPUT"
           echo "Will copy ${TAG_PREFIX}${SUFFIX} -> ${DEST_TAGS}"
 
-      - name: Copy image to Docker Hub
+      # Docker Hub gets an OCI image index, not the Docker manifest list that GHCR and
+      # Quay keep (#1046, #1047). Through mirror.gcr.io, Cromwell can only resolve an
+      # OCI index's digest, and without a digest it turns call caching off (#1163).
+      # crane copy puts the blobs and per-platform manifests into the Docker Hub repo;
+      # the script then pushes OCI versions of those manifests (same blobs, OCI media
+      # types) and points every tag at an OCI index of them.
+      - name: Copy image to Docker Hub as an OCI index
+        if: steps.tags.outputs.dest_tags != ''
         env:
           SRC_TAG: ${{ steps.tags.outputs.src_tag }}
           DEST_TAGS: ${{ steps.tags.outputs.dest_tags }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           SRC="${GHCR_REPO}:${SRC_TAG}"
-          for TAG in $DEST_TAGS; do
-            echo "Copying $SRC -> ${DOCKERHUB_REPO}:${TAG}"
-            crane copy "$SRC" "${DOCKERHUB_REPO}:${TAG}"
-          done
+          read -r FIRST_TAG _ <<< "$DEST_TAGS"
+          echo "Copying blobs: $SRC -> ${DOCKERHUB_REPO}:${FIRST_TAG}"
+          crane copy "$SRC" "${DOCKERHUB_REPO}:${FIRST_TAG}"
+
+          TAG_ARGS=()
+          for TAG in $DEST_TAGS; do TAG_ARGS+=(--tag "$TAG"); done
+          python3 -I .github/scripts/dockerhub_oci_index.py \
+            --src "$SRC" --dest "$DOCKERHUB_REPO" "${TAG_ARGS[@]}"
 
       # Pull the new release tag (amd64, every layer) through mirror.gcr.io so
       # Google's Docker Hub cache holds it before the first Terra task asks for
@@ -1795,3 +1814,17 @@ jobs:
           if [[ -n "$MINOR_TAG" ]]; then
             retry "Fetching manifest ${MIRROR_REPO}:${MINOR_TAG}" crane digest --platform linux/amd64 "${MIRROR_REPO}:${MINOR_TAG}"
           fi
+
+          # Cromwell's digest lookup (#1163): mirror.gcr.io must answer its OCI fallback
+          # request with an OCI index. A 404 here means Terra will run with caching off.
+          ACCEPT="application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json"
+          for TAG in $DEST_TAGS; do
+            URL="https://${MIRROR_REPO%%/*}/v2/${MIRROR_REPO#*/}/manifests/${TAG}"
+            check_mirror() {
+              local ctype
+              ctype=$(curl -sS -f -o /dev/null -w '%{content_type}' -H "Accept: $ACCEPT" "$URL") || return 1
+              echo "  ${TAG}: ${ctype}"
+              [[ "$ctype" == application/vnd.oci.image.index.v1+json* ]]
+            }
+            retry "Checking ${MIRROR_REPO}:${TAG} serves an OCI index to Cromwell's request" check_mirror
+          done
