@@ -1678,12 +1678,6 @@ jobs:
           - flavor: mega
 
     steps:
-      - name: Checkout scripts
-        uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-          sparse-checkout: .github/scripts
-
       - name: Install crane
         uses: imjasonh/setup-crane@v0.4
 
@@ -1745,26 +1739,54 @@ jobs:
       # Docker Hub gets an OCI image index, not the Docker manifest list that GHCR and
       # Quay keep (#1046, #1047). Through mirror.gcr.io, Cromwell can only resolve an
       # OCI index's digest, and without a digest it turns call caching off (#1163).
-      # crane copy puts the blobs and per-platform manifests into the Docker Hub repo;
-      # the script then pushes OCI versions of those manifests (same blobs, OCI media
-      # types) and points every tag at an OCI index of them.
+      # crane copy puts the per-platform Docker v2 manifests and their blobs into the
+      # Docker Hub repo. crane index append then wraps those same manifests, unchanged,
+      # in an OCI index (its default; --docker-empty-base would make a manifest list).
+      # This exact shape got call-cache hits on Terra (see #1163).
       - name: Copy image to Docker Hub as an OCI index
         if: steps.tags.outputs.dest_tags != ''
         env:
           SRC_TAG: ${{ steps.tags.outputs.src_tag }}
           DEST_TAGS: ${{ steps.tags.outputs.dest_tags }}
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           SRC="${GHCR_REPO}:${SRC_TAG}"
-          read -r FIRST_TAG _ <<< "$DEST_TAGS"
-          echo "Copying blobs: $SRC -> ${DOCKERHUB_REPO}:${FIRST_TAG}"
-          crane copy "$SRC" "${DOCKERHUB_REPO}:${FIRST_TAG}"
+          read -r FIRST_TAG OTHER_TAGS <<< "$DEST_TAGS"
+          DEST="${DOCKERHUB_REPO}:${FIRST_TAG}"
 
-          TAG_ARGS=()
-          for TAG in $DEST_TAGS; do TAG_ARGS+=(--tag "$TAG"); done
-          python3 -I .github/scripts/dockerhub_oci_index.py \
-            --src "$SRC" --dest "$DOCKERHUB_REPO" "${TAG_ARGS[@]}"
+          echo "Copying $SRC -> $DEST"
+          crane copy "$SRC" "$DEST"
+
+          # Per-platform children, skipping any attestation entries
+          CHILDREN=$(crane manifest "$SRC" | jq -r '.manifests[] | select(.platform.os != "unknown") | .digest')
+          if [[ $(echo "$CHILDREN" | wc -w) -lt 2 ]]; then
+            echo "::error::$SRC should list amd64 and arm64 manifests; got: $CHILDREN"
+            exit 1
+          fi
+          APPEND_ARGS=()
+          for D in $CHILDREN; do APPEND_ARGS+=(-m "${DOCKERHUB_REPO}@${D}"); done
+          echo "Re-tagging $DEST as an OCI index of: ${CHILDREN//$'\n'/ }"
+          crane index append "${APPEND_ARGS[@]}" -t "$DEST"
+
+          for TAG in $OTHER_TAGS; do
+            echo "Tagging $DEST -> ${DOCKERHUB_REPO}:${TAG}"
+            crane tag "$DEST" "$TAG"
+          done
+
+          # Read every tag back: OCI index, same digest, both platforms
+          WANT=$(crane digest "$DEST")
+          for TAG in $DEST_TAGS; do
+            REF="${DOCKERHUB_REPO}:${TAG}"
+            MANIFEST=$(crane manifest "$REF")
+            TYPE=$(echo "$MANIFEST" | jq -r .mediaType)
+            PLATFORMS=$(echo "$MANIFEST" | jq -r '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort | join(",")')
+            GOT=$(crane digest "$REF")
+            echo "$REF: $TYPE $GOT [$PLATFORMS]"
+            if [[ "$TYPE" != "application/vnd.oci.image.index.v1+json" || "$GOT" != "$WANT" \
+                  || "$PLATFORMS" != *linux/amd64* || "$PLATFORMS" != *linux/arm64* ]]; then
+              echo "::error::$REF is not the expected OCI index ($WANT, linux/amd64 + linux/arm64)"
+              exit 1
+            fi
+          done
 
       # Pull the new release tag (amd64, every layer) through mirror.gcr.io so
       # Google's Docker Hub cache holds it before the first Terra task asks for
