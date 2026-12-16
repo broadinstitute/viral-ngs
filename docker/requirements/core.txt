@@ -49,5 +49,6 @@ picard>=3.4.0
 prinseq>=0.20.4
 sambamba>=1.0.1
 samtools>=1.21
+seqkit>=2.12.0
 splitcode>=0.31.6
 trimmomatic>=0.40
