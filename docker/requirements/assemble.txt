@@ -15,6 +15,10 @@ ruby>=4.0
 muscle>=3.8,<4
 spades>=4.2.0
 
+# Long-read assemblers
+flye>=2.9.6
+myloasm>=0.7.0
+
 # Read simulation and sampling
 rasusa>=3.0.0
 wgsim>=1.0

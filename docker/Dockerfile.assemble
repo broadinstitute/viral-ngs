@@ -4,6 +4,7 @@
 # This provides:
 # - All core bioinformatics tools (from core image)
 # - Assembly tools: SPAdes, MUMmer, MAFFT, Muscle, Gap2Seq, etc.
+# - Long-read assemblers: Flye, myloasm
 # - ANI/clustering tools: skani, fastani, sourmash
 #
 # Usage:
@@ -76,6 +77,8 @@ RUN pip install --no-cache-dir . && \
 RUN python -c "from viral_ngs import read_utils, illumina; print('Core modules OK')" && \
     python -c "from viral_ngs import assembly; print('Assembly module OK')" && \
     python -c "from viral_ngs.assemble import spades, mummer, mafft, skani; print('Assembly tools OK')" && \
+    flye --version && \
+    myloasm --help > /dev/null && \
     freebayes --version
 
 # Check the perl modules with the ENV above alone. Exec form skips the activating shell, whose
