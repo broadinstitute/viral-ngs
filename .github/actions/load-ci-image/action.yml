@@ -1,0 +1,71 @@
+name: 'Load CI Image Artifact'
+description: >
+  Fork-PR handoff (see #1153): a fork PR's token cannot push to GHCR, so its build
+  jobs save each image as a `type=docker` tarball artifact instead. This downloads
+  one and either loads it into the Docker daemon (for tests and scans) or unpacks
+  it as an OCI layout (for a downstream build's named build context). The tarball
+  carries both manifest.json and index.json, so it serves both purposes.
+inputs:
+  name:
+    description: 'Artifact name, e.g. ci-image-core-amd64'
+    required: true
+  mode:
+    description: '"load" (into the Docker daemon) or "context" (unpack as an OCI layout directory)'
+    default: 'load'
+  context-dir:
+    description: 'Where to unpack the OCI layout when mode is "context"'
+    default: ''
+  image:
+    description: 'mode "load": the image name the tarball was built with, checked after loading'
+    default: ''
+  tag-as:
+    description: 'mode "load": an extra local tag for the loaded image, e.g. the multi-arch tag tests use'
+    default: ''
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Download image artifact
+      uses: actions/download-artifact@v8
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ runner.temp }}/${{ inputs.name }}
+
+    - name: Load or unpack image
+      shell: bash
+      env:
+        TARBALL: ${{ runner.temp }}/${{ inputs.name }}/ci-image.tar
+        MODE: ${{ inputs.mode }}
+        CONTEXT_DIR: ${{ inputs.context-dir }}
+        IMAGE: ${{ inputs.image }}
+        TAG_AS: ${{ inputs.tag-as }}
+      run: |
+        set -euo pipefail
+        ls -l "$TARBALL"
+        case "$MODE" in
+          load)
+            docker load -i "$TARBALL"
+            if [ -n "$IMAGE" ]; then
+              docker image inspect "$IMAGE" --format 'Loaded {{index .RepoTags 0}} ({{.Id}})'
+              if [ -n "$TAG_AS" ]; then
+                docker tag "$IMAGE" "$TAG_AS"
+                echo "Tagged as $TAG_AS"
+              fi
+            fi
+            ;;
+          context)
+            if [ -z "$CONTEXT_DIR" ]; then
+              echo "::error::mode=context needs context-dir"
+              exit 1
+            fi
+            mkdir -p "$CONTEXT_DIR"
+            tar -xf "$TARBALL" -C "$CONTEXT_DIR"
+            test -f "$CONTEXT_DIR/index.json"
+            ;;
+          *)
+            echo "::error::unknown mode: $MODE"
+            exit 1
+            ;;
+        esac
+        # Free the disk: the tarball is no longer needed.
+        rm -f "$TARBALL"
