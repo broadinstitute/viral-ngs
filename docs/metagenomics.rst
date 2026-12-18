@@ -162,20 +162,40 @@ Build a database from reference FASTAs, then profile one or more BAMs::
 
 Each record of a multi-record reference FASTA is sketched as its own genome by
 default (sylph's ``-i``); pass ``--no_individual_records`` to treat one file as
-one genome. **The database subsampling rate must be no larger than the read
-rate**, and ``-k`` must match on both sides; the wrapper checks both and fails
-with a clear message, because sylph itself only logs an error and writes an
-empty table.
+one genome. For a reference set too large to pass on one command line, list the
+paths in a file and use ``--ref_list`` instead of positional arguments.
 
-Sketching can be split from profiling across workflow tasks::
+**The database subsampling rate must be no larger than the read rate**, and
+``-k`` must match on both sides; the wrapper checks both and fails with a clear
+message, because sylph itself only logs an error and writes an empty table.
 
-    metagenomics sylph_sketch sketches/ sample1.bam --sampleNames sample1 --c 100
+Sample names must be unique. They name both the sketch files and the rows of
+the combined profile, so two inputs whose basenames collide (``runA/s1.bam``
+and ``runB/s1.bam``) are rejected rather than one silently overwriting the
+other; pass distinct ``--sampleNames`` in that case.
+
+Sketching can be split from profiling across workflow tasks. sylph names a
+sketch ``<sample>.paired.sylsp`` or ``<sample>.sylsp`` depending on whether the
+BAM was paired, so ask for a manifest rather than predicting the name::
+
+    metagenomics sylph_sketch sketches/ sample1.bam --sampleNames sample1 \
+        --c 100 --outSketchPaths sketches.tsv
     metagenomics sylph viral_refs.syldb \
-        --inBams sketches/sample1.paired.sylsp \
+        --inBams $(cut -f2 sketches.tsv) \
         --outReports sample1.sylph.tsv
 
+The manifest has one ``sample<TAB>sketch_path`` line per input, with an empty
+path where a BAM held no reads and sylph therefore wrote no sketch.
+
 ``metagenomics sylph_query`` runs ``sylph query`` instead: containment ANI for
-every hit, without profile's k-mer reassignment or abundance estimates.
+every hit, without profile's k-mer reassignment or abundance estimates. It
+accepts ``--estimate_unknown`` and ``--estimate_read_counts``, but ``query``
+emits no abundance columns, so those only affect its coverage estimate.
+
+``metagenomics sylph_convert_db`` converts a ``.syldb`` into a two-stage
+``.syl2db``, whose sparse first-stage screen is what ``--screen_ani`` tunes.
+sylph's cookbook recommends keeping small viral genomes in a plain ``.syldb``
+instead.
 
 Downstream reporting and summaries
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -189,6 +209,8 @@ so sylph results flow through the shared reporting path::
         sample1.kreport.txt
     metagenomics krona sample1.kreport.txt krona_db sample1.html --inputType kraken2
 
+The report is also accepted by ``taxlevel_summary``, but **not** by
+``report_merge``, which expects kraken's per-read rows rather than a report.
 The seqid-to-taxid map is a two-column ``seqid<TAB>taxid`` file, the same
 format as a kraken2 ``krakenuniq.map``, keyed on the first token of sylph's
 ``Contig_name``. sylph reports abundance and coverage rather than read counts,
@@ -206,9 +228,17 @@ taxids and names::
         --seqid_taxid_map seqid2taxid.map --tax_dir taxonomy/
 
 ``sylph_tax`` wraps ``sylph-tax taxprof`` for sylph's own pre-built taxonomies
-(GTDB, IMG/VR 4.1), writing MetaPhlAn-style ``.sylphmpa`` files. Its taxonomy
-metadata directory, from ``sylph-tax download``, is an external input and is
-never downloaded at runtime.
+(GTDB, IMG/VR 4.1), writing MetaPhlAn-style ``.sylphmpa`` files::
+
+    sylph-tax download --download-to /databases/sylph-tax/
+    metagenomics sylph_tax annotated_ sample1.sylph.tsv \
+        --taxonomy_metadata IMGVR_4.1 --taxonomy_dir /databases/sylph-tax/
+
+The metadata directory is an external input and is never downloaded at
+runtime. sylph-tax finds it through a config file, which this command writes
+for the run; pass ``--taxonomy_config`` instead to reuse the config that
+``sylph-tax download`` already wrote. Paths to custom metadata TSVs can be
+given to ``--taxonomy_metadata`` directly and need neither option.
 
 Interpretation caveats
 ~~~~~~~~~~~~~~~~~~~~~~~

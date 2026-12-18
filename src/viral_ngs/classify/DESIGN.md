@@ -513,15 +513,58 @@ as a very rough estimate: depth x genome size / mean read length). Without it
 the column is a relative abundance percentage used as a ranking weight, and
 the report should be read as relative, not as a read census.
 
+The report is input for `metagenomics.py krona --inputType kraken2` (which
+reads taxid from column 5 and magnitude from column 3) and for
+`taxlevel_summary`, which parses the same six-column indented format. It is
+**not** input for `report_merge`: that command expects kraken's *per-read*
+rows, with the query ID and taxid in columns 2 and 3, and would read a
+report's count column as a taxid.
+
+A taxid that the supplied `nodes.dmp` does not contain is folded into
+unclassified with a warning, rather than counting toward the report's
+denominator while never appearing in it.
+
 References are mapped to taxids through a two-column `seqid<TAB>taxid` file —
 the same format as a kraken2 `krakenuniq.map` or a centrifuger
 `--conversion-table` — keyed on the first token of sylph's `Contig_name`.
 sylph-tax is not used for this: it emits GTDB-style clade strings for its own
 pre-built databases, not NCBI taxids, so it cannot feed the shared
 krona/`taxlevel_summary` path. `sylph_tax` remains available separately for
-sylph-tax's own `.sylphmpa` output, and takes its metadata directory as an
-external input (via `SYLPH_TAXONOMY_CONFIG`) rather than downloading at
-runtime. Hits absent from the map are counted as unclassified, with a warning.
+sylph-tax's own `.sylphmpa` output, and takes its metadata as an external
+input rather than downloading at runtime: sylph-tax locates the metadata
+through a config file named by `SYLPH_TAXONOMY_CONFIG`, so `--taxonomy_dir`
+writes one for the run and `--taxonomy_config` reuses an existing one. That
+config must carry a `version` field, which sylph-tax compares against its own
+and without which it refuses the file, so the running sylph-tax's version is
+recorded rather than a hardcoded one. A pre-built taxonomy name with neither
+option is rejected up front instead of failing inside sylph-tax. Hits absent from the map are counted as unclassified, with a warning.
+
+### Sample names must be unique
+
+Sample names are sylph's `-S` values, the basis of the sketch filenames, and
+the keys the per-sample split uses. Two inputs that derive the same name, such
+as `runA/s1.bam` and `runB/s1.bam`, would otherwise overwrite one another's
+sketch, profile one sample twice, and leave one requested `--outReports` path
+unwritten — a missing declared output in WDL, with no error. Duplicates are
+therefore rejected up front, before any sketching, by
+`_check_sample_names_unique()`.
+
+Because sylph names a sketch `<sample>.paired.sylsp` or `<sample>.sylsp`
+depending on pairing, and writes nothing at all for a BAM with no reads, the
+names cannot be predicted by a workflow; `sylph_sketch --outSketchPaths`
+writes a `sample<TAB>path` manifest so the sketch/profile split stays
+declarable.
+
+### Reading sketch parameters cheaply
+
+`sylph inspect` on a database also lists every genome it holds — IMG/VR 4.1 is
+~2.9M vOTUs — so parsing its YAML whole to read `c` and `k` would be ruinous
+on a real database. `sketch_params()` therefore streams `sylph inspect`'s
+stdout and keeps only each entry's top-level scalars, skipping nested blocks
+such as `genome_files:` without parsing them. `inspect()` itself still returns
+the full structure for callers that want it. A database format `inspect`
+cannot read downgrades to a warning rather than refusing to profile at all;
+two-stage `.syl2db` databases are readable and are checked like any other.
 
 ### Open questions deferred to #1166
 
@@ -548,6 +591,6 @@ floors as unestablished.
 | Sketch each BAM in its own `sylph sketch` call, then profile all samples in one call. | Pairing and deduplication are per-sample properties; database loading is the expensive shared step. |
 | Pass `-S` sample names. | Keeps `Sample_file` a stable identifier instead of a temporary FASTQ path, which is what the per-sample split and sylph-tax output names key on. |
 | Default `-i` (individual records) on `sylph_build`. | A multi-record viral reference FASTA must be sketched per record; one file per genome is the prokaryotic-MAG assumption. |
-| Derive kreport counts from `Sequence_abundance` rather than skipping the converter. | Pipeline interoperability with krona, `report_merge` and `taxlevel_summary` is worth more than refusing to synthesize, as long as the approximation is documented and `--estimate_read_counts` is the documented lever. |
+| Derive kreport counts from `Sequence_abundance` rather than skipping the converter. | Pipeline interoperability with krona and `taxlevel_summary` is worth more than refusing to synthesize, as long as the approximation is documented and `--estimate_read_counts` is the documented lever. |
 | Map references to taxids with a `seqid<TAB>taxid` file instead of sylph-tax. | sylph-tax emits GTDB clade strings for its own databases; the shared viral-ngs reporting path is NCBI-taxid based, and our own databases are built from NCBI references. |
 | Keep `-c 100` as the default for both genomes and reads. | sylph's viral cookbook guidance; small viral genomes yield too few sketched k-mers at `-c 200`. Tuning is #1166. |

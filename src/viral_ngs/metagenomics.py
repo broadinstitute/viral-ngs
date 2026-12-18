@@ -651,7 +651,9 @@ def _sylph_sketch_args(parser, default_c):
     parser.add_argument('--c', dest='c', type=int, default=default_c,
                         help='Subsampling rate (default %(default)s; sylph\'s own default is 200, '
                              'but its viral cookbook recommends 100 for viral genomes and reads). '
-                             'The database -c must be <= the read -c.')
+                             'The database -c must be <= the read -c. Ignored for inputs that are '
+                             'already-sketched .sylsp files, which keep the rate they were '
+                             'sketched at.')
     parser.add_argument('--k', dest='k', type=int, default=sylph.DEFAULT_K, choices=(21, 31),
                         help='k-mer size (default %(default)s).')
     return parser
@@ -681,8 +683,10 @@ def _sylph_contain_args(parser):
                         help='Report rough estimated read counts in Sequence_abundance instead of '
                              'relative abundance. Implies --estimate_unknown.')
     parser.add_argument('--screen_ani', type=float,
-                        help='Two-stage (.syl2db) databases only: minimum adjusted ANI to pass the '
-                             'first-stage screen (sylph default: 85).')
+                        help='Two-stage (.syl2db) databases only: minimum adjusted ANI to pass '
+                             'the first-stage screen (sylph default: 85). sylph_build writes a '
+                             'plain .syldb; use sylph_convert_db to make a two-stage '
+                             'database. This option does nothing for a plain .syldb.')
     return parser
 
 
@@ -768,7 +772,11 @@ __commands__.append(('sylph_query', parser_sylph_query))
 
 def parser_sylph_build(parser=argparse.ArgumentParser()):
     parser.add_argument('out_db', help='Output database path; .syldb is appended if absent.')
-    parser.add_argument('ref_fastas', nargs='+', help='Reference FASTA file(s) to sketch.')
+    parser.add_argument('ref_fastas', nargs='*', help='Reference FASTA file(s) to sketch.')
+    parser.add_argument('--ref_list',
+                        help='File listing reference FASTA paths, one per line, instead of '
+                             'passing them as arguments. Use this for reference sets too '
+                             'large for one command line. Mutually exclusive with ref_fastas.')
     parser.add_argument('--no_individual_records', action='store_true',
                         help='Treat each input FASTA as one genome instead of each record as one '
                              'genome. By default records are sketched individually (sylph -i), '
@@ -782,20 +790,42 @@ def parser_sylph_build(parser=argparse.ArgumentParser()):
     return parser
 
 
-def main_sylph_build(out_db, ref_fastas, no_individual_records=False,
-                     min_spacing=None, c=None, k=None, threads=None):
+def main_sylph_build(out_db, ref_fastas=None, ref_list=None,
+                     no_individual_records=False, min_spacing=None, c=None,
+                     k=None, threads=None):
     '''
         Sketch reference FASTAs into a sylph database (.syldb).
     '''
     sylph_tool = sylph.Sylph()
     sylph_tool.sketch_genomes(
-        ref_fastas, out_db, c=c, k=k,
-        individual_records=not no_individual_records,
+        ref_fastas=ref_fastas or None, ref_list=ref_list, out_db=out_db,
+        c=c, k=k, individual_records=not no_individual_records,
         min_spacing=min_spacing, num_threads=threads,
     )
 
 
 __commands__.append(('sylph_build', parser_sylph_build))
+
+
+def parser_sylph_convert_db(parser=argparse.ArgumentParser()):
+    parser.add_argument('in_db', help='Input sylph database (.syldb).')
+    parser.add_argument('out_db', help='Output database path; .syl2db is appended if absent.')
+    cmd.common_args(parser, (('loglevel', None), ('version', None), ('tmp_dir', None)))
+    cmd.attach_main(parser, main_sylph_convert_db, split_args=True)
+    return parser
+
+
+def main_sylph_convert_db(in_db, out_db):
+    '''
+        Convert a .syldb into a two-stage .syl2db, whose sparse first-stage
+        screen is what --screen_ani tunes. sylph's viral cookbook recommends
+        keeping small viral genomes in a plain .syldb instead.
+    '''
+    sylph_tool = sylph.Sylph()
+    sylph_tool.convert_db_two_screen(in_db, out_db)
+
+
+__commands__.append(('sylph_convert_db', parser_sylph_convert_db))
 
 
 def parser_sylph_sketch(parser=argparse.ArgumentParser()):
@@ -809,6 +839,12 @@ def parser_sylph_sketch(parser=argparse.ArgumentParser()):
                              '(sylph default: 0.0001).')
     parser.add_argument('--no_dedup', action='store_true',
                         help='Disable sylph read deduplication (not recommended for Illumina).')
+    parser.add_argument('--outSketchPaths',
+                        help='Write a sample<TAB>sketch_path manifest here. sylph names a '
+                             'sketch <sample>.paired.sylsp or <sample>.sylsp depending on '
+                             'whether the BAM was paired, and writes nothing for a BAM with '
+                             'no reads, so a workflow cannot predict the names; the manifest '
+                             'gives them, with an empty path for an empty BAM.')
     _sylph_sketch_args(parser, sylph.DEFAULT_C)
     cmd.common_args(parser, (('threads', None), ('loglevel', None), ('version', None), ('tmp_dir', None)))
     cmd.attach_main(parser, main_sylph_sketch, split_args=True)
@@ -816,19 +852,25 @@ def parser_sylph_sketch(parser=argparse.ArgumentParser()):
 
 
 def main_sylph_sketch(out_dir, inBams, sampleNames=None, fpr=None,
-                      no_dedup=False, c=None, k=None, threads=None):
+                      no_dedup=False, outSketchPaths=None, c=None, k=None,
+                      threads=None):
     '''
         Sketch reads from unaligned BAMs into sylph .sylsp sample sketches, so
         that sketching and profiling can be split across workflow tasks.
     '''
     sylph_tool = sylph.Sylph()
+    sample_names = sampleNames or [sylph._sample_name_for_bam(bam) for bam in inBams]
     sketches = sylph_tool.sketch_reads(
-        inBams, out_dir, sample_names=sampleNames, c=c, k=k, fpr=fpr,
+        inBams, out_dir, sample_names=sample_names, c=c, k=k, fpr=fpr,
         no_dedup=no_dedup, num_threads=threads,
     )
     for in_bam, sketch in zip(inBams, sketches):
         if sketch is None:
             log.warning('No sketch written for %s: the BAM held no reads', in_bam)
+    if outSketchPaths:
+        with open(outSketchPaths, 'wt') as outf:
+            for sample_name, sketch in zip(sample_names, sketches):
+                outf.write('%s\t%s\n' % (sample_name, sketch or ''))
 
 
 __commands__.append(('sylph_sketch', parser_sylph_sketch))
@@ -842,8 +884,13 @@ def parser_sylph_tax(parser=argparse.ArgumentParser()):
                         help='sylph-tax taxonomy identifiers (e.g. IMGVR_4.1, GTDB_r232) or paths '
                              'to custom metadata TSVs. Must match the database that was profiled.')
     parser.add_argument('--taxonomy_dir',
-                        help='Directory holding metadata downloaded by `sylph-tax download`. '
-                             'Required for pre-built taxonomies; never downloaded at runtime.')
+                        help='Directory holding the metadata that `sylph-tax download` '
+                             'fetched. Required when --taxonomy_metadata names a pre-built '
+                             'taxonomy, unless --taxonomy_config is given. Nothing is '
+                             'downloaded at runtime.')
+    parser.add_argument('--taxonomy_config',
+                        help='An existing sylph-tax config.json to use instead of '
+                             '--taxonomy_dir, passed through unchanged.')
     parser.add_argument('--annotate_virus_hosts', action='store_true',
                         help='Add viral host columns (pre-built viral taxonomies only).')
     parser.add_argument('--pavian', action='store_true',
@@ -854,13 +901,14 @@ def parser_sylph_tax(parser=argparse.ArgumentParser()):
 
 
 def main_sylph_tax(out_prefix, profiles, taxonomy_metadata, taxonomy_dir=None,
-                   annotate_virus_hosts=False, pavian=False):
+                   taxonomy_config=None, annotate_virus_hosts=False, pavian=False):
     '''
         Annotate sylph profile TSVs with taxonomy using `sylph-tax taxprof`.
     '''
     sylph_tool = sylph.Sylph()
     sylph_tool.taxprof(
         profiles, out_prefix, taxonomy_metadata, taxonomy_dir=taxonomy_dir,
+        taxonomy_config=taxonomy_config,
         annotate_virus_hosts=annotate_virus_hosts, pavian=pavian,
     )
 
@@ -884,8 +932,8 @@ def parser_sylph_kreport(parser=argparse.ArgumentParser()):
 def main_sylph_kreport(profile, tax_dir, seqid_taxid_map, output):
     '''
         Convert a sylph profile to a kraken2-style hierarchical report, for
-        `metagenomics.py krona --inputType kraken2`, report_merge and
-        taxlevel_summary. sylph reports abundance, not read counts, so the
+        `metagenomics.py krona --inputType kraken2` and taxlevel_summary.
+        Not input for report_merge, which takes kraken's per-read rows. sylph reports abundance, not read counts, so the
         counts are synthesized from Sequence_abundance; run the profile with
         --estimate_read_counts for them to approximate reads. See
         classify/DESIGN.md.

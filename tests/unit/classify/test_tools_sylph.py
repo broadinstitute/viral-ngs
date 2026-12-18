@@ -1,6 +1,10 @@
 # Unit tests for the sylph wrapper and its metagenomics.py commands
 import argparse
+import io
+import json
+import subprocess
 import os
+import shutil
 import textwrap
 from unittest.mock import patch
 
@@ -109,9 +113,35 @@ def test_sketch_genomes_without_individual_records(sylph_tool, sylph_inputs, tmp
     assert '-i' not in mock.call_args[0][0]
 
 
-def test_sketch_genomes_requires_a_reference(sylph_tool):
-    with pytest.raises(ValueError, match='At least one reference'):
-        sylph_tool.sketch_genomes([], 'db')
+def test_sketch_genomes_requires_exactly_one_reference_input(sylph_tool, tmp_path,
+                                                             sylph_inputs):
+    with pytest.raises(ValueError, match='exactly one'):
+        sylph_tool.sketch_genomes([], str(tmp_path / 'db'))
+    with pytest.raises(ValueError, match='exactly one'):
+        sylph_tool.sketch_genomes(sylph_inputs['refs'], str(tmp_path / 'db'),
+                                  ref_list=str(tmp_path / 'list.txt'))
+
+
+def test_sketch_genomes_from_ref_list(sylph_tool, sylph_inputs, tmp_path):
+    '''A file of paths keeps a huge reference set off the command line.'''
+    ref_list = str(tmp_path / 'refs.txt')
+    with open(ref_list, 'wt') as outf:
+        outf.write('\n'.join(sylph_inputs['refs']) + '\n')
+    db_base = str(tmp_path / 'ebola')
+
+    with patch('viral_ngs.classify.sylph.subprocess.check_call',
+               side_effect=lambda cmd, **kw: open(db_base + '.syldb', 'wt').close()) as mock:
+        sylph_tool.sketch_genomes(out_db=db_base, ref_list=ref_list, c=100)
+
+    args = mock.call_args[0][0]
+    assert util_misc.list_contains(['--gl', ref_list], args)
+    assert '-g' not in args
+
+
+def test_sketch_genomes_rejects_missing_ref_list(sylph_tool, tmp_path):
+    with pytest.raises(FileNotFoundError):
+        sylph_tool.sketch_genomes(out_db=str(tmp_path / 'db'),
+                                  ref_list=str(tmp_path / 'nope.txt'))
 
 
 def _patch_bam_to_fastq(sizes):
@@ -190,21 +220,53 @@ def test_sketch_reads_rejects_mismatched_sample_names(sylph_tool, sylph_inputs, 
                                 sample_names=['a', 'b'])
 
 
+def test_sketch_reads_rejects_duplicate_sample_names(sylph_tool, sylph_inputs, tmp_path):
+    '''Two sketches with one name would overwrite each other in out_dir.'''
+    with patch('viral_ngs.classify.sylph.subprocess.check_call') as mock_check_call:
+        with pytest.raises(ValueError, match='Duplicate sylph sample name'):
+            sylph_tool.sketch_reads([sylph_inputs['bam'], sylph_inputs['bam']],
+                                    str(tmp_path), sample_names=['s1', 's1'])
+    mock_check_call.assert_not_called()
+
+
+def test_sketch_reads_rejects_colliding_basenames(sylph_tool, sylph_inputs, tmp_path):
+    '''Derived names collide when inputs differ only by directory.'''
+    run_a = tmp_path / 'runA'
+    run_b = tmp_path / 'runB'
+    run_a.mkdir()
+    run_b.mkdir()
+    bams = []
+    for run in (run_a, run_b):
+        bam = run / 's1.bam'
+        shutil.copyfile(sylph_inputs['bam'], str(bam))
+        bams.append(str(bam))
+
+    with pytest.raises(ValueError, match='Duplicate sylph sample name'):
+        sylph_tool.sketch_reads(bams, str(tmp_path / 'sketches'))
+
+
+def test_profile_bams_rejects_duplicate_sample_names(sylph_tool, sylph_inputs, tmp_path):
+    '''Otherwise one of the requested --outReports is never written.'''
+    db = str(tmp_path / 'db.syldb')
+    open(db, 'wt').close()
+    with patch.object(sylph_tool, '_sketch_one_bam') as mock_sketch, \
+            patch.object(sylph_tool, '_contain') as mock_contain:
+        with pytest.raises(ValueError, match='Duplicate sylph sample name'):
+            sylph_tool.profile_bams(
+                [db], [sylph_inputs['bam'], sylph_inputs['bam']],
+                [str(tmp_path / 'a.tsv'), str(tmp_path / 'b.tsv')],
+                sample_names=['s1', 's1'])
+    mock_sketch.assert_not_called()
+    mock_contain.assert_not_called()
+    assert not os.path.exists(str(tmp_path / 'a.tsv'))
+
+
 def test_default_sample_name_strips_bam_extension():
     assert sylph._sample_name_for_bam('/x/y/sample1.bam') == 'sample1'
     assert sylph._sample_name_for_bam('/x/y/sample1.cleaned.bam') == 'sample1.cleaned'
 
 
 # ------------------------------------------------------- sketch parameters
-
-INSPECT_DB_YAML = textwrap.dedent('''\
-    - database_file: ebola.syldb
-      c: 200
-      k: 31
-      genome_files:
-      - file_name: refs.fa
-        genome_kmers_num: 135
-    ''')
 
 INSPECT_SAMPLE_YAML = textwrap.dedent('''\
     - file_name: reads.1.fastq
@@ -215,39 +277,43 @@ INSPECT_SAMPLE_YAML = textwrap.dedent('''\
     ''')
 
 
-def _patch_inspect(sylph_tool, yaml_by_path):
-    '''Make Sylph.inspect return parsed YAML keyed by the inspected path.'''
-    import yaml as _yaml
+def _patch_sketch_params(sylph_tool, params_by_path):
+    '''Make Sylph.sketch_params return (name, c, k) keyed by inspected path.'''
 
-    def fake_inspect(paths):
+    def fake_sketch_params(paths):
         if isinstance(paths, str):
             paths = [paths]
-        out = []
-        for path in paths:
-            out.extend(_yaml.safe_load(yaml_by_path[path]))
-        return out
+        return [params_by_path[path] for path in paths]
 
-    return patch.object(sylph_tool, 'inspect', side_effect=fake_inspect)
+    return patch.object(sylph_tool, 'sketch_params', side_effect=fake_sketch_params)
 
 
 def test_validate_sketch_params_rejects_sparser_database(sylph_tool):
-    with _patch_inspect(sylph_tool, {'db.syldb': INSPECT_DB_YAML,
-                                     's.sylsp': INSPECT_SAMPLE_YAML}):
+    with _patch_sketch_params(sylph_tool, {'db.syldb': ('db.syldb', 200, 31),
+                                           's.sylsp': ('mysample', 100, 31)}):
         with pytest.raises(ValueError, match=r'sparser'):
             sylph_tool.validate_sketch_params(['db.syldb'], ['s.sylsp'])
 
 
 def test_validate_sketch_params_accepts_denser_database(sylph_tool):
-    db_yaml = INSPECT_DB_YAML.replace('c: 200', 'c: 50')
-    with _patch_inspect(sylph_tool, {'db.syldb': db_yaml, 's.sylsp': INSPECT_SAMPLE_YAML}):
+    with _patch_sketch_params(sylph_tool, {'db.syldb': ('db.syldb', 50, 31),
+                                           's.sylsp': ('mysample', 100, 31)}):
         sylph_tool.validate_sketch_params(['db.syldb'], ['s.sylsp'])
 
 
 def test_validate_sketch_params_rejects_k_mismatch(sylph_tool):
-    db_yaml = INSPECT_DB_YAML.replace('c: 200', 'c: 100').replace('k: 31', 'k: 21')
-    with _patch_inspect(sylph_tool, {'db.syldb': db_yaml, 's.sylsp': INSPECT_SAMPLE_YAML}):
+    with _patch_sketch_params(sylph_tool, {'db.syldb': ('db.syldb', 100, 21),
+                                           's.sylsp': ('mysample', 100, 31)}):
         with pytest.raises(ValueError, match='same k'):
             sylph_tool.validate_sketch_params(['db.syldb'], ['s.sylsp'])
+
+
+def test_validate_sketch_params_checks_two_stage_databases(sylph_tool):
+    '''sylph inspect does read a .syl2db, so the check applies to it too.'''
+    with _patch_sketch_params(sylph_tool, {'db.syl2db': ('db.syl2db', 200, 31),
+                                           's.sylsp': ('mysample', 100, 31)}):
+        with pytest.raises(ValueError, match=r'sparser'):
+            sylph_tool.validate_sketch_params(['db.syl2db'], ['s.sylsp'])
 
 
 # -------------------------------------------------------- profile / query
@@ -576,6 +642,41 @@ def test_taxprof_rejects_missing_taxonomy_dir(sylph_tool, tmp_path):
                            taxonomy_dir=str(tmp_path / 'nope'))
 
 
+def test_taxprof_requires_metadata_location_for_prebuilt_taxonomies(sylph_tool, tmp_path):
+    '''A pre-built name without its downloaded metadata cannot work.'''
+    with patch('viral_ngs.classify.sylph.subprocess.check_call') as mock_check_call:
+        with pytest.raises(ValueError, match='pre-built taxonomy names'):
+            sylph_tool.taxprof(['p.tsv'], str(tmp_path / 'out_'), ['IMGVR_4.1'])
+    mock_check_call.assert_not_called()
+
+
+def test_taxprof_allows_custom_metadata_without_a_config(sylph_tool, tmp_path):
+    '''A custom metadata TSV path needs no sylph-tax config at all.'''
+    metadata = str(tmp_path / 'custom.tsv')
+    open(metadata, 'wt').close()
+    with patch('viral_ngs.classify.sylph.subprocess.check_call') as mock_check_call:
+        sylph_tool.taxprof(['p.tsv'], str(tmp_path / 'out_'), [metadata])
+    assert 'SYLPH_TAXONOMY_CONFIG' not in mock_check_call.call_args[1]['env']
+
+
+def test_taxprof_passes_an_existing_config_through(sylph_tool, tmp_path):
+    config = str(tmp_path / 'config.json')
+    with open(config, 'wt') as outf:
+        outf.write('{"version": "1.9.2", "taxonomy_dir": "/elsewhere"}')
+    with patch('viral_ngs.classify.sylph.subprocess.check_call') as mock_check_call:
+        sylph_tool.taxprof(['p.tsv'], str(tmp_path / 'out_'), ['IMGVR_4.1'],
+                           taxonomy_config=config)
+    assert mock_check_call.call_args[1]['env']['SYLPH_TAXONOMY_CONFIG'] == config
+
+
+def test_taxprof_rejects_both_config_forms(sylph_tool, tmp_path):
+    config = str(tmp_path / 'config.json')
+    open(config, 'wt').close()
+    with pytest.raises(ValueError, match='at most one'):
+        sylph_tool.taxprof(['p.tsv'], str(tmp_path / 'out_'), ['IMGVR_4.1'],
+                           taxonomy_dir=str(tmp_path), taxonomy_config=config)
+
+
 # ----------------------------------------------------- CLI parser round-trips
 
 def test_parser_sylph_round_trip(sylph_inputs):
@@ -666,5 +767,222 @@ def test_sylph_top_hits_tax_dir_requires_map(tmp_path):
 
 def test_sylph_commands_are_registered():
     names = {name for name, _ in metagenomics.__commands__}
-    assert {'sylph', 'sylph_query', 'sylph_build', 'sylph_sketch', 'sylph_tax',
-            'sylph_kreport', 'sylph_top_hits'}.issubset(names)
+    assert {'sylph', 'sylph_query', 'sylph_build', 'sylph_convert_db',
+            'sylph_sketch', 'sylph_tax', 'sylph_kreport',
+            'sylph_top_hits'}.issubset(names)
+
+
+# ------------------------------------------- empty-output header under -u
+
+def test_header_only_uses_true_cov_with_estimate_unknown(tmp_path):
+    out = str(tmp_path / 'empty.tsv')
+    sylph.write_header_only(out, estimate_unknown=True)
+    with open(out) as inf:
+        header = inf.read().rstrip('\n').split('\t')
+    assert sylph.COVERAGE_COLUMN_UNKNOWN in header
+    assert sylph.COVERAGE_COLUMN not in header
+
+
+def test_profile_with_no_samples_matches_schema_the_run_would_write(sylph_tool, tmp_path):
+    # An all-empty run must not emit a different schema than a run with hits.
+    db = str(tmp_path / 'db.syldb')
+    open(db, 'wt').close()
+    out = str(tmp_path / 'profile.tsv')
+
+    sylph_tool.profile([db], [None], out, estimate_read_counts=True)
+    with open(out) as inf:
+        header = inf.read().rstrip('\n').split('\t')
+    assert sylph.COVERAGE_COLUMN_UNKNOWN in header
+
+    sylph_tool.profile([db], [None], out, estimate_unknown=True)
+    with open(out) as inf:
+        assert sylph.COVERAGE_COLUMN_UNKNOWN in inf.read().split('\t')
+
+
+# ------------------------------------------------- sketch parameter reading
+
+INSPECT_DB_YAML_WITH_GENOMES = textwrap.dedent('''\
+    - database_file: big.syldb
+      c: 100
+      k: 31
+      min_spacing_parameter: 30
+      genome_files:
+      - file_name: refs.fa
+        genome_kmers_num: 149
+        first_contig_name: NC_014373.1 Bundibugyo ebolavirus
+        genome_size: 18940
+      - file_name: refs.fa
+        genome_kmers_num: 151
+        first_contig_name: NC_004161.1 Reston ebolavirus
+        genome_size: 18891
+    ''')
+
+
+def test_sketch_params_skips_the_genome_inventory(sylph_tool):
+    # Only the top-level scalars are read, never the per-genome list: `sylph
+    # inspect` on a large database lists every genome it holds, which must not
+    # be parsed into memory just to read c and k.
+    with patch('viral_ngs.classify.sylph.subprocess.Popen', autospec=True) as mock_popen:
+        proc = mock_popen.return_value
+        proc.stdout = io.StringIO(INSPECT_DB_YAML_WITH_GENOMES)
+        proc.wait.return_value = 0
+        params = sylph_tool.sketch_params(['big.syldb'])
+
+    assert params == [('big.syldb', 100, 31)]
+
+
+def test_sketch_params_reads_sample_sketches(sylph_tool):
+    with patch('viral_ngs.classify.sylph.subprocess.Popen', autospec=True) as mock_popen:
+        proc = mock_popen.return_value
+        proc.stdout = io.StringIO(INSPECT_SAMPLE_YAML)
+        proc.wait.return_value = 0
+        params = sylph_tool.sketch_params(['s.sylsp'])
+
+    assert params == [('mysample', 100, 31)]
+
+
+def test_sketch_params_raises_on_failure(sylph_tool):
+    with patch('viral_ngs.classify.sylph.subprocess.Popen', autospec=True) as mock_popen:
+        proc = mock_popen.return_value
+        proc.stdout = io.StringIO('')
+        proc.wait.return_value = 1
+        with pytest.raises(subprocess.CalledProcessError):
+            sylph_tool.sketch_params(['weird.syl2db'])
+
+
+def test_validate_skips_check_when_database_cannot_be_inspected(sylph_tool):
+    # An uninspectable database format must not block profiling outright.
+    def fake_params(paths):
+        if any(str(p).endswith('.syl2db') for p in paths):
+            raise subprocess.CalledProcessError(1, 'sylph inspect')
+        return [('s.sylsp', 100, 31)]
+
+    with patch.object(sylph_tool, 'sketch_params', side_effect=fake_params):
+        sylph_tool.validate_sketch_params(['db.syl2db'], ['s.sylsp'])
+
+
+# ------------------------------------------------------ kreport robustness
+
+def test_to_kreport_folds_taxids_missing_from_the_taxonomy(sylph_inputs, tmp_path):
+    # A taxid absent from nodes.dmp must not deflate everyone else's percentage.
+    profile = _write_profile(str(tmp_path / 'p.tsv'), rows=PROFILE_ROWS[:2])
+    out = str(tmp_path / 'report.txt')
+    seqid_map = str(tmp_path / 'map.tsv')
+    with open(seqid_map, 'wt') as outf:
+        outf.write('NC_002549.1\t186538\n')
+        outf.write('NC_006432.1\t999999999\n')
+
+    sylph.Sylph.to_kreport(profile, sylph_inputs['tax_dir'], seqid_map, out)
+
+    with open(out) as inf:
+        rows = [line.rstrip('\n').split('\t') for line in inf if line.strip()]
+    by_taxid = {row[4]: row for row in rows}
+    assert '999999999' not in by_taxid
+    # the unknown taxid is reported as unclassified, so the counts still add up
+    assert '0' in by_taxid
+    assert int(by_taxid['1'][1]) + int(by_taxid['0'][1]) == 92 + 8
+
+
+def test_split_by_sample_preserves_quotes_in_contig_names(tmp_path):
+    # csv quoting must not rewrite a reference name that contains a quote.
+    rows = [list(PROFILE_ROWS[0])]
+    rows[0][-1] = 'NC_002549.1 Zaire "quoted" isolate'
+    combined = _write_profile(str(tmp_path / 'combined.tsv'), rows=rows)
+    out = str(tmp_path / 'sample1.tsv')
+    sylph.Sylph.split_by_sample(combined, {'sample1': out})
+    with open(out) as inf:
+        assert 'Zaire "quoted" isolate' in inf.read()
+
+
+def test_taxprof_writes_a_config_sylph_tax_can_load(sylph_tool, tmp_path):
+    '''sylph-tax reads config['version'] unconditionally and rejects the file
+    without it, so the running sylph-tax's version must be recorded.'''
+    tax_dir = str(tmp_path / 'tax "dir"')
+    os.makedirs(tax_dir)
+    captured = {}
+
+    def fake_check_call(cmd, **kwargs):
+        with open(kwargs['env']['SYLPH_TAXONOMY_CONFIG']) as inf:
+            captured['config'] = json.load(inf)
+
+    with patch('viral_ngs.classify.sylph.subprocess.check_call',
+               side_effect=fake_check_call), \
+            patch.object(sylph_tool, 'tax_version', return_value='1.9.2'):
+        sylph_tool.taxprof(['p.tsv'], str(tmp_path / 'out_'), ['IMGVR_4.1'],
+                           taxonomy_dir=tax_dir)
+    assert captured['config'] == {'taxonomy_dir': tax_dir, 'version': '1.9.2'}
+
+
+# ----------------------------------------------- sketch manifest and ref_list
+
+def test_sylph_sketch_writes_a_manifest(sylph_inputs, tmp_path):
+    # The manifest is how a workflow learns the runtime-dependent sketch names.
+    manifest = str(tmp_path / 'sketches.tsv')
+    sketch_path = str(tmp_path / 'sk' / 'sample1.paired.sylsp')
+    parser = metagenomics.parser_sylph_sketch(argparse.ArgumentParser())
+    args = parser.parse_args([str(tmp_path / 'sk'), sylph_inputs['bam'],
+                              '--sampleNames', 'sample1',
+                              '--outSketchPaths', manifest])
+    with patch('viral_ngs.classify.sylph.Sylph.sketch_reads', autospec=True,
+               return_value=[sketch_path]):
+        args.func_main(args)
+    with open(manifest) as inf:
+        assert inf.read() == 'sample1\t%s\n' % sketch_path
+
+
+def test_sylph_sketch_manifest_records_empty_bams(sylph_inputs, tmp_path):
+    manifest = str(tmp_path / 'sketches.tsv')
+    parser = metagenomics.parser_sylph_sketch(argparse.ArgumentParser())
+    args = parser.parse_args([str(tmp_path / 'sk'), sylph_inputs['bam'],
+                              '--outSketchPaths', manifest])
+    with patch('viral_ngs.classify.sylph.Sylph.sketch_reads', autospec=True,
+               return_value=[None]):
+        args.func_main(args)
+    with open(manifest) as inf:
+        assert inf.read() == 'test-reads\t\n'
+
+
+def test_parser_sylph_build_accepts_ref_list(tmp_path):
+    ref_list = str(tmp_path / 'refs.txt')
+    open(ref_list, 'wt').close()
+    parser = metagenomics.parser_sylph_build(argparse.ArgumentParser())
+    args = parser.parse_args([str(tmp_path / 'db'), '--ref_list', ref_list])
+    with patch('viral_ngs.classify.sylph.Sylph.sketch_genomes', autospec=True) as mock_build:
+        args.func_main(args)
+    assert mock_build.call_args[1]['ref_list'] == ref_list
+    assert mock_build.call_args[1]['ref_fastas'] is None
+
+
+def test_query_header_keeps_eff_cov_with_estimate_unknown(tmp_path):
+    """Verified against sylph 1.1.0: query accepts -u but does not rename the column."""
+    out = str(tmp_path / 'empty.tsv')
+    sylph.write_header_only(out, subcommand='query', estimate_unknown=True)
+    with open(out) as inf:
+        header = inf.read().rstrip('\n').split('\t')
+    assert header == sylph.SYLPH_QUERY_HEADER
+    assert sylph.COVERAGE_COLUMN in header
+
+
+def test_convert_db_two_screen_builds_expected_command(sylph_tool, tmp_path):
+    in_db = str(tmp_path / 'db.syldb')
+    open(in_db, 'wt').close()
+    out_base = str(tmp_path / 'two')
+
+    with patch('viral_ngs.classify.sylph.subprocess.check_call',
+               side_effect=lambda cmd, **kw: open(out_base + '.syl2db', 'wt').close()) as mock:
+        out = sylph_tool.convert_db_two_screen(in_db, out_base + '.syl2db')
+
+    args = mock.call_args[0][0]
+    assert args[:2] == ['sylph', 'convert-db-two-screen']
+    assert util_misc.list_contains(['-o', out_base], args)
+    assert args[-1] == in_db
+    assert out == out_base + '.syl2db'
+
+
+def test_parser_sylph_convert_db_round_trip(tmp_path):
+    parser = metagenomics.parser_sylph_convert_db(argparse.ArgumentParser())
+    args = parser.parse_args([str(tmp_path / 'db.syldb'), str(tmp_path / 'two')])
+    with patch('viral_ngs.classify.sylph.Sylph.convert_db_two_screen',
+               autospec=True) as mock_convert:
+        args.func_main(args)
+    assert mock_convert.call_count == 1

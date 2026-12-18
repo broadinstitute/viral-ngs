@@ -257,3 +257,89 @@ def test_empty_bam_gives_header_only_profile(ebola_db, empty_bam, tmp_path):
                                sample_names=['empty'], read_c=100, num_threads=2)
     with open(out_report) as inf:
         assert inf.read() == '\t'.join(sylph.SYLPH_PROFILE_HEADER) + '\n'
+
+
+def test_two_stage_database_round_trip(ebola_db, metagenomics_simple, tmp_path):
+    """sylph_convert_db makes the .syl2db that --screen_ani applies to."""
+    two_stage = str(tmp_path / 'two')
+    parser = metagenomics.parser_sylph_convert_db(argparse.ArgumentParser())
+    args = parser.parse_args([ebola_db, two_stage])
+    args.func_main(args)
+    assert os.path.isfile(two_stage + '.syl2db')
+
+    # the database/read parameter check reads a .syl2db too
+    params = sylph.Sylph().sketch_params([two_stage + '.syl2db'])
+    assert params and params[0][1] == 100 and params[0][2] == 31
+
+    out_report = str(tmp_path / 'two.tsv')
+    parser = metagenomics.parser_sylph(argparse.ArgumentParser())
+    args = parser.parse_args([two_stage + '.syl2db', '--inBams',
+                              metagenomics_simple['bam'], '--outReports', out_report,
+                              '--sampleNames', 'sample1', '--c', '100',
+                              '--min_ani', '90', '--screen_ani', '85', '--threads', '2'])
+    args.func_main(args)
+    assert sylph.Sylph.parse_profile(out_report)
+
+
+def test_duplicate_sample_names_are_rejected(ebola_db, metagenomics_simple, tmp_path):
+    """Colliding basenames would overwrite one sketch and skip one report."""
+    bams = []
+    for run in ('runA', 'runB'):
+        run_dir = tmp_path / run
+        run_dir.mkdir()
+        bam = str(run_dir / 's1.bam')
+        shutil.copyfile(metagenomics_simple['bam'], bam)
+        bams.append(bam)
+
+    out1 = str(tmp_path / 'a.tsv')
+    out2 = str(tmp_path / 'b.tsv')
+    parser = metagenomics.parser_sylph(argparse.ArgumentParser())
+    args = parser.parse_args([ebola_db, '--inBams', *bams,
+                              '--outReports', out1, out2, '--c', '100'])
+    with pytest.raises(ValueError, match='Duplicate sylph sample name'):
+        args.func_main(args)
+    assert not os.path.exists(out1)
+    assert not os.path.exists(out2)
+
+
+def test_sketch_manifest_feeds_profile(ebola_db, metagenomics_simple, tmp_path):
+    """The manifest removes the need to predict sylph's sketch file names."""
+    sketch_dir = str(tmp_path / 'sketches')
+    manifest = str(tmp_path / 'sketches.tsv')
+    parser = metagenomics.parser_sylph_sketch(argparse.ArgumentParser())
+    args = parser.parse_args([sketch_dir, metagenomics_simple['bam'],
+                              '--sampleNames', 'sample1', '--c', '100',
+                              '--outSketchPaths', manifest])
+    args.func_main(args)
+
+    with open(manifest) as inf:
+        rows = [line.rstrip('\n').split('\t') for line in inf if line.strip()]
+    assert len(rows) == 1
+    sample, sketch_path = rows[0]
+    assert sample == 'sample1'
+    assert os.path.isfile(sketch_path)
+
+    out_report = str(tmp_path / 'from_manifest.tsv')
+    parser = metagenomics.parser_sylph(argparse.ArgumentParser())
+    args = parser.parse_args([ebola_db, '--inBams', sketch_path,
+                              '--outReports', out_report, '--min_ani', '90'])
+    args.func_main(args)
+    assert sylph.Sylph.parse_profile(out_report)
+
+
+def test_build_from_ref_list(metagenomics_simple, tmp_path):
+    """A file of paths keeps a large reference set off the command line."""
+    ref_list = str(tmp_path / 'refs.txt')
+    with open(ref_list, 'wt') as outf:
+        outf.write('\n'.join(metagenomics_simple['refs']) + '\n')
+    out_db = str(tmp_path / 'fromlist')
+
+    parser = metagenomics.parser_sylph_build(argparse.ArgumentParser())
+    args = parser.parse_args([out_db, '--ref_list', ref_list, '--c', '100',
+                              '--threads', '2'])
+    args.func_main(args)
+
+    db_path = out_db + '.syldb'
+    assert os.path.isfile(db_path)
+    entries = sylph.Sylph().inspect([db_path])
+    assert len(entries[0]['genome_files']) == len(metagenomics_simple['refs'])
