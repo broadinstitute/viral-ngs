@@ -96,12 +96,15 @@ def test_uncompressed_file_type():
     assert uft('test.fasta.gz') == '.fasta'
     assert uft('test.fasta.bz2') == '.fasta'
     assert uft('test.fasta') == '.fasta'
+    assert uft('test.fasta.xz') == '.fasta'
     assert uft('test.fa.zst') == '.fa'
     assert uft('test.txt.lz4') == '.txt'
     assert uft('test.gz') == ''
+    assert uft('test.xz') == ''
 
     assert uft('/tmp/test.fasta.gz') == '.fasta'
     assert uft('/test/dir/test.fasta.bz2') == '.fasta'
+    assert uft('/a/b/c/test.fasta.xz') == '.fasta'
     assert uft('/a/b/c/test.fasta') == '.fasta'
     assert uft('/a/test.gz') == ''
 
@@ -145,6 +148,37 @@ def test_decompress_line_by_line(request, expected_plaintext, compressed_input_f
         for line in inf:
             outf.write(line)
     assert filecmp.cmp(out, expected_plaintext, shallow=False)
+
+
+def test_open_or_gzopen_round_trips_xz_text(tmp_path):
+    """xz was the one format open_or_gzopen did not recognize.
+
+    Without this branch an .xz file fell through to a plain text open() and
+    raised UnicodeDecodeError on read, even though the name said xz.
+    """
+    output = os.path.join(str(tmp_path), 'output.tsv.xz')
+    value = 'col1\tcol2\nvalue1\tvalue2\n'
+
+    with viral_ngs.core.file.open_or_gzopen(output, 'wt') as outf:
+        outf.write(value)
+
+    # really xz-compressed, not plain text with an .xz name
+    with open(output, 'rb') as inf:
+        assert inf.read(6) == b'\xfd\x37\x7a\x58\x5a\x00'
+
+    with viral_ngs.core.file.open_or_gzopen(output, 'rt') as inf:
+        assert inf.read() == value
+
+
+def test_open_or_gzopen_reads_empty_xz(tmp_path):
+    """An empty xz stream must read back as empty, not raise."""
+    output = os.path.join(str(tmp_path), 'empty.fasta.xz')
+
+    with viral_ngs.core.file.open_or_gzopen(output, 'wt') as outf:
+        pass
+
+    with viral_ngs.core.file.open_or_gzopen(output, 'rt') as inf:
+        assert inf.read() == ''
 
 
 def test_open_or_gzopen_writes_zst_text(tmp_path):
