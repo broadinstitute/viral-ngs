@@ -986,3 +986,197 @@ def test_parser_sylph_convert_db_round_trip(tmp_path):
                autospec=True) as mock_convert:
         args.func_main(args)
     assert mock_convert.call_count == 1
+
+
+# ------------------------------------------ pre-made sketch sample names
+
+def _sketch_params_patch(sylph_tool, recorded_by_path):
+    def fake(paths):
+        if isinstance(paths, str):
+            paths = [paths]
+        return [(recorded_by_path[p], 100, 31) for p in paths]
+    return patch.object(sylph_tool, 'sketch_params', side_effect=fake)
+
+
+def test_sketch_input_keeps_its_recorded_sample_name(sylph_tool, tmp_path):
+    # Sample_file for a .sylsp comes from the -S baked in at sketch time.
+    sketch = str(tmp_path / 'odd-name.paired.sylsp')
+    open(sketch, 'wt').close()
+    with _sketch_params_patch(sylph_tool, {sketch: 'recorded_name'}):
+        assert sylph_tool._resolve_sample_names([sketch]) == ['recorded_name']
+
+
+def test_conflicting_sample_name_for_a_sketch_is_rejected(sylph_tool, tmp_path):
+    # Otherwise the split looks for rows under a name sylph never wrote and
+    # fails after all the profiling work is done, with no output written.
+    sketch = str(tmp_path / 'sample1.paired.sylsp')
+    open(sketch, 'wt').close()
+    with _sketch_params_patch(sylph_tool, {sketch: 'sample1'}):
+        with pytest.raises(ValueError, match='was sketched as sample'):
+            sylph_tool._resolve_sample_names([sketch], ['mysample'])
+
+
+def test_matching_sample_name_for_a_sketch_is_accepted(sylph_tool, tmp_path):
+    sketch = str(tmp_path / 'sample1.paired.sylsp')
+    open(sketch, 'wt').close()
+    with _sketch_params_patch(sylph_tool, {sketch: 'sample1'}):
+        assert sylph_tool._resolve_sample_names([sketch], ['sample1']) == ['sample1']
+
+
+def test_bam_sample_names_are_ours_to_choose(sylph_tool, sylph_inputs):
+    with patch.object(sylph_tool, 'sketch_params') as mock_params:
+        assert sylph_tool._resolve_sample_names(
+            [sylph_inputs['bam']], ['whatever']) == ['whatever']
+    mock_params.assert_not_called()
+
+
+def test_unreadable_sketch_falls_back_to_the_filename(sylph_tool, tmp_path):
+    sketch = str(tmp_path / 'sample1.paired.sylsp')
+    open(sketch, 'wt').close()
+
+    def boom(paths):
+        raise subprocess.CalledProcessError(1, 'sylph inspect')
+
+    with patch.object(sylph_tool, 'sketch_params', side_effect=boom):
+        assert sylph_tool._resolve_sample_names([sketch]) == ['sample1']
+
+
+def test_default_sample_names_for_both_input_kinds():
+    assert sylph.default_sample_names(
+        ['/x/s1.bam', '/x/s2.paired.sylsp', '/x/s3.sylsp']) == ['s1', 's2', 's3']
+
+
+# -------------------------------------------------- csv fidelity, round 2
+
+def test_top_hits_preserves_quotes_in_contig_names(tmp_path):
+    # csv would escape the quote even under QUOTE_NONE.
+    rows = [list(PROFILE_ROWS[0])]
+    rows[0][-1] = 'NC_002549.1 Zaire "quoted" isolate'
+    profile = _write_profile(str(tmp_path / 'p.tsv'), rows=rows)
+    out = str(tmp_path / 'top.tsv')
+    sylph.Sylph.top_hits(profile, out)
+    with open(out) as inf:
+        contents = inf.read()
+    assert 'Zaire "quoted" isolate' in contents
+    assert '\\"' not in contents
+
+
+def test_parse_profile_preserves_a_leading_quote(tmp_path):
+    # The default csv dialect strips it, which changes _seq_id()'s first token
+    # and so the seqid-to-taxid lookup.
+    rows = [list(PROFILE_ROWS[0])]
+    rows[0][-1] = '"NC_002549.1" Zaire isolate'
+    profile = _write_profile(str(tmp_path / 'p.tsv'), rows=rows)
+    parsed = sylph.Sylph.parse_profile(profile)
+    assert parsed[0]['Contig_name'] == '"NC_002549.1" Zaire isolate'
+
+
+# -------------------------------------------- parameter-check escape hatch
+
+def test_skip_param_check_bypasses_inspect(sylph_tool, tmp_path):
+    db = str(tmp_path / 'db.syldb')
+    sketch = str(tmp_path / 's.sylsp')
+    open(db, 'wt').close()
+    open(sketch, 'wt').close()
+    out = str(tmp_path / 'profile.tsv')
+
+    with patch.object(sylph_tool, 'validate_sketch_params') as mock_validate, \
+            patch('viral_ngs.classify.sylph.subprocess.check_call',
+                  side_effect=lambda cmd, **kw: _write_profile(out, rows=[])):
+        sylph_tool.profile([db], [sketch], out, validate_params=False)
+    mock_validate.assert_not_called()
+
+
+def test_missing_sketch_file_is_named(sylph_tool, tmp_path):
+    db = str(tmp_path / 'db.syldb')
+    open(db, 'wt').close()
+    with pytest.raises(FileNotFoundError, match='gone.sylsp'):
+        sylph_tool.profile([db], [str(tmp_path / 'gone.sylsp')],
+                           str(tmp_path / 'o.tsv'))
+
+
+def test_validate_skips_check_when_a_sketch_cannot_be_inspected(sylph_tool):
+    # The sample side must degrade the same way the database side does.
+    def fake_params(paths):
+        if any(str(p).endswith('.sylsp') for p in paths):
+            raise subprocess.CalledProcessError(1, 'sylph inspect')
+        return [('db.syldb', 100, 31)]
+
+    with patch.object(sylph_tool, 'sketch_params', side_effect=fake_params):
+        sylph_tool.validate_sketch_params(['db.syldb'], ['s.sylsp'])
+
+
+# -------------------------------------------------------- sylph-tax guards
+
+def test_taxprof_refuses_to_write_a_config_without_a_version(sylph_tool, tmp_path):
+    # sylph-tax rejects a config with no version field, so writing one would
+    # fail with a message pointing at the config instead of the real cause.
+    tax_dir = str(tmp_path / 'tax')
+    os.makedirs(tax_dir)
+    with patch.object(sylph_tool, 'tax_version', return_value=None), \
+            patch('viral_ngs.classify.sylph.subprocess.check_call') as mock_check_call:
+        with pytest.raises(RuntimeError, match='version'):
+            sylph_tool.taxprof(['p.tsv'], str(tmp_path / 'out_'), ['IMGVR_4.1'],
+                               taxonomy_dir=tax_dir)
+    mock_check_call.assert_not_called()
+
+
+def test_taxprof_names_a_missing_custom_metadata_file(sylph_tool, tmp_path):
+    # A mistyped path should not be reported as a pre-built taxonomy name.
+    with pytest.raises(FileNotFoundError, match='custom.tsv'):
+        sylph_tool.taxprof(['p.tsv'], str(tmp_path / 'out_'),
+                           [str(tmp_path / 'custom.tsv')])
+
+
+# --------------------------------------------------- CLI surface additions
+
+def test_parser_sylph_exposes_read_sketching_knobs(sylph_inputs):
+    parser = metagenomics.parser_sylph(argparse.ArgumentParser())
+    args = parser.parse_args([
+        'db.syldb', '--inBams', sylph_inputs['bam'], '--outReports', 'out.tsv',
+        '--fpr', '0.001', '--no_dedup', '--skip_param_check',
+        '--min_number_kmers', '7.5',
+    ])
+    assert args.fpr == 0.001 and args.no_dedup is True
+    assert args.skip_param_check is True
+    assert args.min_number_kmers == 7.5
+
+    with patch('viral_ngs.classify.sylph.Sylph.profile_bams', autospec=True) as mock_profile:
+        args.func_main(args)
+    kwargs = mock_profile.call_args[1]
+    assert kwargs['fpr'] == 0.001
+    assert kwargs['no_dedup'] is True
+    assert kwargs['validate_params'] is False
+
+
+def test_parser_sylph_convert_db_passes_threads(tmp_path):
+    in_db = str(tmp_path / 'db.syldb')
+    open(in_db, 'wt').close()
+    parser = metagenomics.parser_sylph_convert_db(argparse.ArgumentParser())
+    args = parser.parse_args([in_db, str(tmp_path / 'two'), '--threads', '3'])
+    with patch('viral_ngs.classify.sylph.Sylph.convert_db_two_screen',
+               autospec=True) as mock_convert:
+        args.func_main(args)
+    assert mock_convert.call_args[1]['num_threads'] == 3
+
+
+def test_sylph_build_without_references_is_a_usage_error(tmp_path):
+    parser = metagenomics.parser_sylph_build(argparse.ArgumentParser())
+    args = parser.parse_args([str(tmp_path / 'db')])
+    with pytest.raises(ValueError, match='--ref_list'):
+        args.func_main(args)
+
+
+def test_top_hits_creates_its_output_directory(tmp_path):
+    profile = _write_profile(str(tmp_path / 'p.tsv'))
+    out = str(tmp_path / 'nested' / 'dir' / 'top.tsv')
+    sylph.Sylph.top_hits(profile, out)
+    assert os.path.isfile(out)
+
+
+def test_kreport_creates_its_output_directory(sylph_inputs, tmp_path):
+    profile = _write_profile(str(tmp_path / 'p.tsv'), rows=PROFILE_ROWS[:1])
+    out = str(tmp_path / 'nested' / 'report.txt')
+    sylph.Sylph.to_kreport(profile, sylph_inputs['tax_dir'],
+                           sylph_inputs['seqid_map'], out)
+    assert os.path.isfile(out)

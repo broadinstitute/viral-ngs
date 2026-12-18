@@ -659,12 +659,24 @@ def _sylph_sketch_args(parser, default_c):
     return parser
 
 
+def _sylph_read_sketch_args(parser):
+    parser.add_argument('--fpr', type=float,
+                        help='False positive rate for read deduplication hashing '
+                             '(sylph default: 0.0001). Applies to BAM inputs, which are '
+                             'sketched by this command.')
+    parser.add_argument('--no_dedup', action='store_true',
+                        help='Disable sylph read deduplication (not recommended for '
+                             'Illumina). Applies to BAM inputs, which are sketched by '
+                             'this command.')
+    return parser
+
+
 def _sylph_contain_args(parser):
     parser.add_argument('--min_ani', type=float,
                         help='Minimum adjusted ANI to report, 0-100 (sylph default: 95 for '
                              'profile, 90 for query; both are prokaryotic species conventions '
                              'that likely do not suit viral taxonomy).')
-    parser.add_argument('--min_number_kmers', type=int,
+    parser.add_argument('--min_number_kmers', type=float,
                         help='Discard genomes with fewer than this many sampled k-mers '
                              '(sylph default: 10).')
     parser.add_argument('--min_contain', type=int,
@@ -682,6 +694,12 @@ def _sylph_contain_args(parser):
     parser.add_argument('--estimate_read_counts', action='store_true',
                         help='Report rough estimated read counts in Sequence_abundance instead of '
                              'relative abundance. Implies --estimate_unknown.')
+    parser.add_argument('--skip_param_check', action='store_true',
+                        help='Skip the database/read -c and -k compatibility check, which '
+                             'runs `sylph inspect` on the database and so loads it an '
+                             'extra time. Worth skipping only for a very large database, '
+                             'and at the cost of an incompatible pair producing an empty '
+                             'table instead of an error.')
     parser.add_argument('--screen_ani', type=float,
                         help='Two-stage (.syl2db) databases only: minimum adjusted ANI to pass '
                              'the first-stage screen (sylph default: 85). sylph_build writes a '
@@ -699,8 +717,11 @@ def parser_sylph(parser=argparse.ArgumentParser()):
                         help='Output profile TSV per input, space separated.')
     parser.add_argument('--sampleNames', nargs='+',
                         help='Sample names written in the Sample_file column, one per input '
-                             '(default: input basename without its extension).')
+                             '(default: input basename without its extension). A pre-made '
+                             '.sylsp input keeps the name it was sketched with, since that '
+                             'is what sylph writes; a conflicting name here is an error.')
     _sylph_sketch_args(parser, sylph.DEFAULT_C)
+    _sylph_read_sketch_args(parser)
     _sylph_contain_args(parser)
     cmd.common_args(parser, (('threads', None), ('loglevel', None), ('version', None), ('tmp_dir', None)))
     cmd.attach_main(parser, main_sylph, split_args=True)
@@ -710,7 +731,8 @@ def parser_sylph(parser=argparse.ArgumentParser()):
 def main_sylph(db, inBams, outReports, sampleNames=None, c=None, k=None,
                min_ani=None, min_number_kmers=None, min_contain=None,
                min_count_correct=None, estimate_unknown=False, read_seq_id=None,
-               estimate_read_counts=False, screen_ani=None, threads=None):
+               estimate_read_counts=False, screen_ani=None, skip_param_check=False,
+               fpr=None, no_dedup=False, threads=None):
     '''
         Profile reads against a sylph database with `sylph profile`, writing one
         profile TSV per input sample. All samples are profiled in a single sylph
@@ -719,12 +741,12 @@ def main_sylph(db, inBams, outReports, sampleNames=None, c=None, k=None,
     sylph_tool = sylph.Sylph()
     sylph_tool.profile_bams(
         db, inBams, outReports, sample_names=sampleNames,
-        read_c=c, k=k, subcommand='profile',
+        read_c=c, k=k, subcommand='profile', fpr=fpr, no_dedup=no_dedup,
         min_ani=min_ani, min_number_kmers=min_number_kmers,
         min_contain=min_contain, min_count_correct=min_count_correct,
         estimate_unknown=estimate_unknown, read_seq_id=read_seq_id,
         estimate_read_counts=estimate_read_counts, screen_ani=screen_ani,
-        num_threads=threads,
+        validate_params=not skip_param_check, num_threads=threads,
     )
 
 
@@ -738,8 +760,12 @@ def parser_sylph_query(parser=argparse.ArgumentParser()):
     parser.add_argument('--outReports', nargs='+', required=True,
                         help='Output query TSV per input, space separated.')
     parser.add_argument('--sampleNames', nargs='+',
-                        help='Sample names written in the Sample_file column, one per input.')
+                        help='Sample names written in the Sample_file column, one per input '
+                             '(default: input basename without its extension). A pre-made '
+                             '.sylsp input keeps the name it was sketched with, since that '
+                             'is what sylph writes; a conflicting name here is an error.')
     _sylph_sketch_args(parser, sylph.DEFAULT_C)
+    _sylph_read_sketch_args(parser)
     _sylph_contain_args(parser)
     cmd.common_args(parser, (('threads', None), ('loglevel', None), ('version', None), ('tmp_dir', None)))
     cmd.attach_main(parser, main_sylph_query, split_args=True)
@@ -750,7 +776,8 @@ def main_sylph_query(db, inBams, outReports, sampleNames=None, c=None, k=None,
                      min_ani=None, min_number_kmers=None, min_contain=None,
                      min_count_correct=None, estimate_unknown=False,
                      read_seq_id=None, estimate_read_counts=False,
-                     screen_ani=None, threads=None):
+                     screen_ani=None, skip_param_check=False, fpr=None,
+                     no_dedup=False, threads=None):
     '''
         Query reads against a sylph database with `sylph query`: containment ANI
         for every hit, without profile's k-mer reassignment or abundances.
@@ -758,12 +785,12 @@ def main_sylph_query(db, inBams, outReports, sampleNames=None, c=None, k=None,
     sylph_tool = sylph.Sylph()
     sylph_tool.profile_bams(
         db, inBams, outReports, sample_names=sampleNames,
-        read_c=c, k=k, subcommand='query',
+        read_c=c, k=k, subcommand='query', fpr=fpr, no_dedup=no_dedup,
         min_ani=min_ani, min_number_kmers=min_number_kmers,
         min_contain=min_contain, min_count_correct=min_count_correct,
         estimate_unknown=estimate_unknown, read_seq_id=read_seq_id,
         estimate_read_counts=estimate_read_counts, screen_ani=screen_ani,
-        num_threads=threads,
+        validate_params=not skip_param_check, num_threads=threads,
     )
 
 
@@ -796,6 +823,9 @@ def main_sylph_build(out_db, ref_fastas=None, ref_list=None,
     '''
         Sketch reference FASTAs into a sylph database (.syldb).
     '''
+    if bool(ref_fastas) == bool(ref_list):
+        raise ValueError(
+            'Give either reference FASTA paths or --ref_list, and not both')
     sylph_tool = sylph.Sylph()
     sylph_tool.sketch_genomes(
         ref_fastas=ref_fastas or None, ref_list=ref_list, out_db=out_db,
@@ -810,19 +840,19 @@ __commands__.append(('sylph_build', parser_sylph_build))
 def parser_sylph_convert_db(parser=argparse.ArgumentParser()):
     parser.add_argument('in_db', help='Input sylph database (.syldb).')
     parser.add_argument('out_db', help='Output database path; .syl2db is appended if absent.')
-    cmd.common_args(parser, (('loglevel', None), ('version', None), ('tmp_dir', None)))
+    cmd.common_args(parser, (('threads', None), ('loglevel', None), ('version', None), ('tmp_dir', None)))
     cmd.attach_main(parser, main_sylph_convert_db, split_args=True)
     return parser
 
 
-def main_sylph_convert_db(in_db, out_db):
+def main_sylph_convert_db(in_db, out_db, threads=None):
     '''
         Convert a .syldb into a two-stage .syl2db, whose sparse first-stage
         screen is what --screen_ani tunes. sylph's viral cookbook recommends
         keeping small viral genomes in a plain .syldb instead.
     '''
     sylph_tool = sylph.Sylph()
-    sylph_tool.convert_db_two_screen(in_db, out_db)
+    sylph_tool.convert_db_two_screen(in_db, out_db, num_threads=threads)
 
 
 __commands__.append(('sylph_convert_db', parser_sylph_convert_db))
@@ -834,11 +864,7 @@ def parser_sylph_sketch(parser=argparse.ArgumentParser()):
     parser.add_argument('--sampleNames', nargs='+',
                         help='Sample names for the sketches, one per input BAM '
                              '(default: BAM basename without .bam).')
-    parser.add_argument('--fpr', type=float,
-                        help='False positive rate for read deduplication hashing '
-                             '(sylph default: 0.0001).')
-    parser.add_argument('--no_dedup', action='store_true',
-                        help='Disable sylph read deduplication (not recommended for Illumina).')
+    _sylph_read_sketch_args(parser)
     parser.add_argument('--outSketchPaths',
                         help='Write a sample<TAB>sketch_path manifest here. sylph names a '
                              'sketch <sample>.paired.sylsp or <sample>.sylsp depending on '
@@ -859,7 +885,7 @@ def main_sylph_sketch(out_dir, inBams, sampleNames=None, fpr=None,
         that sketching and profiling can be split across workflow tasks.
     '''
     sylph_tool = sylph.Sylph()
-    sample_names = sampleNames or [sylph._sample_name_for_bam(bam) for bam in inBams]
+    sample_names = sampleNames or sylph.default_sample_names(inBams)
     sketches = sylph_tool.sketch_reads(
         inBams, out_dir, sample_names=sample_names, c=c, k=k, fpr=fpr,
         no_dedup=no_dedup, num_threads=threads,
@@ -868,6 +894,9 @@ def main_sylph_sketch(out_dir, inBams, sampleNames=None, fpr=None,
         if sketch is None:
             log.warning('No sketch written for %s: the BAM held no reads', in_bam)
     if outSketchPaths:
+        manifest_dir = os.path.dirname(outSketchPaths)
+        if manifest_dir:
+            file.mkdir_p(manifest_dir)
         with open(outSketchPaths, 'wt') as outf:
             for sample_name, sketch in zip(sample_names, sketches):
                 outf.write('%s\t%s\n' % (sample_name, sketch or ''))
@@ -983,6 +1012,7 @@ def main_sylph_top_hits(output, profiles, min_ani=None, min_containment=None,
 
 
 __commands__.append(('sylph_top_hits', parser_sylph_top_hits))
+
 
 def parser_virnucpro_contigs(parser=argparse.ArgumentParser()):
     parser.add_argument('highestscore_tsv', help='VirNucPro highest-score TSV.')

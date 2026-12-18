@@ -187,6 +187,15 @@ BAM was paired, so ask for a manifest rather than predicting the name::
 The manifest has one ``sample<TAB>sketch_path`` line per input, with an empty
 path where a BAM held no reads and sylph therefore wrote no sketch.
 
+A sketch keeps the sample name it was made with: that name is what sylph
+writes in ``Sample_file``, so ``--sampleNames`` cannot rename a ``.sylsp``
+input, and a conflicting name is rejected rather than silently ignored.
+
+The ``-c``/``-k`` compatibility check runs ``sylph inspect`` on the database,
+which loads it an extra time. On a very large database pass
+``--skip_param_check`` to skip it, accepting that an incompatible pair then
+produces an empty table instead of an error.
+
 ``metagenomics sylph_query`` runs ``sylph query`` instead: containment ANI for
 every hit, without profile's k-mer reassignment or abundance estimates. It
 accepts ``--estimate_unknown`` and ``--estimate_read_counts``, but ``query``

@@ -90,10 +90,66 @@ def test_sketch_genomes_reports_expected_parameters(sylph_tool, ebola_db,
     for _, c, k in params:
         assert c == 100
         assert k == 31
-    # -i is the default, so each reference record is its own genome
     entries = sylph_tool.inspect([ebola_db])
     genomes = entries[0]['genome_files']
     assert len(genomes) == len(metagenomics_simple['refs'])
+
+
+@pytest.fixture(scope='module')
+def multi_record_fasta(tmpdir_module, metagenomics_simple):
+    '''All five references concatenated into one multi-record FASTA.'''
+    out_fasta = os.path.join(tmpdir_module, 'all_refs.fasta')
+    with open(out_fasta, 'wt') as outf:
+        for ref in metagenomics_simple['refs']:
+            with open(ref) as inf:
+                shutil.copyfileobj(inf, outf)
+    return out_fasta
+
+
+def test_individual_records_is_what_separates_genomes(sylph_tool, multi_record_fasta,
+                                                      metagenomics_simple, tmp_path):
+    '''A multi-record FASTA is one genome without -i and five with it.
+
+    This is the case the viral default exists for: the per-reference test
+    FASTAs hold one record each, so they cannot tell the two modes apart.
+    '''
+    with_i = sylph_tool.sketch_genomes([multi_record_fasta],
+                                       str(tmp_path / 'with_i'), c=100, num_threads=2)
+    without_i = sylph_tool.sketch_genomes([multi_record_fasta],
+                                          str(tmp_path / 'without_i'), c=100,
+                                          individual_records=False, num_threads=2)
+
+    assert len(sylph_tool.inspect([with_i])[0]['genome_files']) == \
+        len(metagenomics_simple['refs'])
+    assert len(sylph_tool.inspect([without_i])[0]['genome_files']) == 1
+
+
+def test_sketch_sample_name_cannot_be_overridden(ebola_db, metagenomics_simple, tmp_path):
+    '''A conflicting --sampleNames for a .sylsp fails before any profiling.'''
+    sketch_dir = str(tmp_path / 'sketches')
+    sketches = sylph.Sylph().sketch_reads(
+        [metagenomics_simple['bam']], sketch_dir, sample_names=['sample1'],
+        c=100, num_threads=2)
+
+    out_report = str(tmp_path / 'out.tsv')
+    parser = metagenomics.parser_sylph(argparse.ArgumentParser())
+    args = parser.parse_args([ebola_db, '--inBams', sketches[0],
+                              '--outReports', out_report,
+                              '--sampleNames', 'a_different_name'])
+    with pytest.raises(ValueError, match='was sketched as sample'):
+        args.func_main(args)
+    assert not os.path.exists(out_report)
+
+
+def test_skip_param_check_still_profiles(ebola_db, metagenomics_simple, tmp_path):
+    out_report = str(tmp_path / 'skipped.tsv')
+    parser = metagenomics.parser_sylph(argparse.ArgumentParser())
+    args = parser.parse_args([ebola_db, '--inBams', metagenomics_simple['bam'],
+                              '--outReports', out_report, '--sampleNames', 'sample1',
+                              '--c', '100', '--min_ani', '90',
+                              '--skip_param_check', '--threads', '2'])
+    args.func_main(args)
+    assert sylph.Sylph.parse_profile(out_report)
 
 
 def test_profile_paired_bam_finds_zaire(ebola_db, metagenomics_simple, tmp_path):

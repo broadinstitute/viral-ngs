@@ -115,6 +115,18 @@ def _sample_name_for_bam(in_bam):
     return name
 
 
+def default_sample_names(paths):
+    '''Default sample names for BAM or .sylsp inputs: the basename, trimmed.'''
+    names = []
+    for path in paths:
+        if str(path).endswith('.sylsp'):
+            base = os.path.basename(str(path))[:-len('.sylsp')]
+            names.append(base.removesuffix('.paired'))
+        else:
+            names.append(_sample_name_for_bam(path))
+    return names
+
+
 def _check_sample_names_unique(sample_names, inputs):
     '''Fail fast on duplicate sample names.
 
@@ -178,8 +190,7 @@ class Sylph(core.Tool):
                 args.extend([key, str(value)])
         return args
 
-    def execute(self, subcommand, args=None, options=None, output=None,
-                tool=TOOL_NAME):
+    def execute(self, subcommand, args=None, options=None, tool=TOOL_NAME):
         '''Run a sylph (or sylph-tax) subcommand.
 
         Args:
@@ -188,18 +199,16 @@ class Sylph(core.Tool):
           options: dict of flag -> value; None value means a bare flag, and a
               list value is passed as one flag followed by all of its values
               (sylph's multi-value flags, e.g. -g, -1, -2, -r, -S).
-          output: redirect stdout to this file
+
+        Every sylph subcommand this wrapper runs writes its own output file
+        with -o, so stdout is never redirected here.
         '''
         cmd = [tool, subcommand]
         cmd.extend(self._options_to_args(options))
         cmd.extend(str(a) for a in (args or []))
 
         log.debug('Calling %s: %s', tool, ' '.join(cmd))
-        if output:
-            with open(output, 'wt') as outf:
-                subprocess.check_call(cmd, stdout=outf)
-        else:
-            subprocess.check_call(cmd)
+        subprocess.check_call(cmd)
 
     # ---------------------------------------------------------------- sketch
 
@@ -257,7 +266,10 @@ class Sylph(core.Tool):
 
         db_path = db_base + '.syldb'
         if not os.path.isfile(db_path):
-            raise RuntimeError(f'sylph sketch did not produce {db_path}')
+            raise RuntimeError(
+                f'sylph sketch did not produce {db_path}. sylph writes no database when '
+                'its input holds no sequence records, so check that the reference '
+                'FASTA(s) are non-empty and valid FASTA.')
         return db_path
 
     def sketch_reads(self, in_bams, out_dir, sample_names=None, c=DEFAULT_C,
@@ -348,7 +360,7 @@ class Sylph(core.Tool):
                 f'sylph sketch did not produce {expected} for {in_bam}')
         return expected
 
-    def convert_db_two_screen(self, in_db, out_db):
+    def convert_db_two_screen(self, in_db, out_db, num_threads=None):
         '''Convert a .syldb into a two-stage .syl2db with `convert-db-two-screen`.
 
         A two-stage database screens with a sparse first pass, which is what
@@ -365,7 +377,10 @@ class Sylph(core.Tool):
         if out_dir:
             util_file.mkdir_p(out_dir)
 
-        self.execute('convert-db-two-screen', args=[in_db], options={'-o': db_base})
+        self.execute('convert-db-two-screen', args=[in_db], options={
+            '-o': db_base,
+            '-t': util_misc.sanitize_thread_count(num_threads),
+        })
 
         db_path = db_base + '.syl2db'
         if not os.path.isfile(db_path):
@@ -398,6 +413,11 @@ class Sylph(core.Tool):
         hold in memory for the sake of two numbers. Its output is therefore
         streamed and only each entry's top-level scalars are kept; nested
         blocks such as `genome_files:` are skipped without being parsed.
+
+        This bounds the memory, not the time: inspect still loads the whole
+        database and serializes every genome in it, so a run that validates
+        before profiling loads a large database twice. Callers that cannot
+        afford that can skip the check (`validate_params=False`).
         '''
         if isinstance(paths, str):
             paths = [paths]
@@ -464,14 +484,14 @@ class Sylph(core.Tool):
 
         try:
             db_params = self.sketch_params(db_paths)
+            sample_params = self.sketch_params(sample_paths)
         except subprocess.CalledProcessError:
-            # e.g. a database format `sylph inspect` will not read; leave the
+            # e.g. a sketch format `sylph inspect` will not read; leave the
             # check to sylph rather than refusing to run at all
             log.warning(
                 'Could not read sketch parameters from %s; skipping the '
-                'database/read -c and -k check', db_paths)
+                'database/read -c and -k check', db_paths + sample_paths)
             return
-        sample_params = self.sketch_params(sample_paths)
 
         for db_name, db_c, db_k in db_params:
             for sample_name, sample_c, sample_k in sample_params:
@@ -502,7 +522,7 @@ class Sylph(core.Tool):
                  min_number_kmers=None, min_contain=None,
                  min_count_correct=None, estimate_unknown=False,
                  read_seq_id=None, estimate_read_counts=False,
-                 screen_ani=None, num_threads=None):
+                 screen_ani=None, validate_params=True, num_threads=None):
         if isinstance(dbs, str):
             dbs = [dbs]
         if isinstance(samples, str):
@@ -523,7 +543,16 @@ class Sylph(core.Tool):
             write_header_only(output, subcommand, estimate_unknown=unknown_header)
             return output
 
-        self.validate_sketch_params(dbs, samples)
+        for path in samples:
+            if str(path).endswith('.sylsp') and not os.path.isfile(path):
+                raise FileNotFoundError(path)
+
+        if validate_params:
+            self.validate_sketch_params(dbs, samples)
+        else:
+            log.warning(
+                'Skipping the database/read -c and -k check; sylph writes an empty '
+                'table rather than failing when they are incompatible')
 
         options = {
             '-d': list(dbs),
@@ -555,6 +584,43 @@ class Sylph(core.Tool):
             write_header_only(output, subcommand, estimate_unknown=unknown_header)
         return output
 
+    def _resolve_sample_names(self, inputs, sample_names=None):
+        '''Sample names to split the combined table by, one per input.
+
+        A pre-made .sylsp carries the sample name it was sketched with, and
+        that is what sylph writes in Sample_file; nothing passed here can
+        change it. So a sketch's recorded name always wins, and an explicit
+        name that disagrees with it is an error rather than a split that finds
+        rows for a sample nobody asked about. BAM inputs are sketched in this
+        call, so their names are ours to choose.
+        '''
+        defaults = default_sample_names(inputs)
+        resolved = list(sample_names) if sample_names else list(defaults)
+
+        for i, path in enumerate(inputs):
+            if not str(path).endswith('.sylsp'):
+                continue
+            try:
+                params = self.sketch_params([path])
+            except subprocess.CalledProcessError:
+                log.warning(
+                    'Could not read the sample name recorded in %s; using %s',
+                    path, resolved[i])
+                continue
+            recorded = params[0][0] if params else None
+            if not recorded:
+                continue
+            if sample_names and resolved[i] != recorded:
+                raise ValueError(
+                    f'{path} was sketched as sample {recorded!r}, which is the name '
+                    f'sylph writes in its Sample_file column, but {resolved[i]!r} was '
+                    'requested. A sketch cannot be renamed after the fact: drop the '
+                    'name for this input, pass the recorded one, or re-run '
+                    'sylph_sketch with the name you want.'
+                )
+            resolved[i] = recorded
+        return resolved
+
     def profile_bams(self, dbs, in_bams, out_reports, sample_names=None,
                      read_c=DEFAULT_C, k=DEFAULT_K, fpr=None, no_dedup=False,
                      subcommand='profile', num_threads=None, **kwargs):
@@ -567,18 +633,18 @@ class Sylph(core.Tool):
         in_bams entries may also be pre-made .sylsp sketches, e.g. from
         sketch_reads() in an earlier workflow task.
         '''
+        if isinstance(in_bams, str):
+            in_bams = [in_bams]
+        if isinstance(out_reports, str):
+            out_reports = [out_reports]
         if len(out_reports) != len(in_bams):
             raise ValueError(
                 f'Got {len(in_bams)} inputs but {len(out_reports)} output reports')
-        if sample_names is None:
-            sample_names = [
-                _sample_name_for_bam(path) if not path.endswith('.sylsp')
-                else os.path.basename(path)[:-len('.sylsp')].removesuffix('.paired')
-                for path in in_bams
-            ]
-        elif len(sample_names) != len(in_bams):
+        if sample_names is not None and len(sample_names) != len(in_bams):
             raise ValueError(
                 f'Got {len(in_bams)} inputs but {len(sample_names)} sample names')
+
+        sample_names = self._resolve_sample_names(in_bams, sample_names)
         _check_sample_names_unique(sample_names, in_bams)
 
         for out_report in out_reports:
@@ -621,7 +687,9 @@ class Sylph(core.Tool):
         required = {'Sample_file', 'Genome_file', 'Adjusted_ANI', 'Containment_ind'}
 
         with util_file.open_or_gzopen(str(path), 'rt') as inf:
-            reader = csv.DictReader(inf, delimiter='\t')
+            # QUOTE_NONE: a reference name may contain a double quote, and the
+            # default dialect would silently strip it and change _seq_id()
+            reader = csv.DictReader(inf, delimiter='\t', quoting=csv.QUOTE_NONE)
             if reader.fieldnames is None:
                 raise ValueError(f'{path} is empty; expected at least a sylph header')
             unknown = [col for col in reader.fieldnames if col not in known]
@@ -772,6 +840,9 @@ class Sylph(core.Tool):
         # Render the whole report before touching the output file, so a
         # failure part way through cannot leave a zero-byte report behind.
         lines = list(db.kraken_dfs_report(hits))
+        out_dir = os.path.dirname(output)
+        if out_dir:
+            util_file.mkdir_p(out_dir)
         with open(output, 'wt') as outf:
             for line in lines:
                 print(line, file=outf)
@@ -837,18 +908,21 @@ class Sylph(core.Tool):
                     '_cov': -1.0 if cov is None else cov,
                 })
 
+        out_dir = os.path.dirname(output)
+        if out_dir:
+            util_file.mkdir_p(out_dir)
         with open(output, 'wt') as outf:
-            writer = csv.DictWriter(
-                outf, fieldnames=SYLPH_TOP_HITS_HEADER,
-                delimiter='\t', lineterminator='\n', extrasaction='ignore',
-                quoting=csv.QUOTE_NONE, escapechar='\\')
-            writer.writeheader()
+            # written by hand rather than through csv, which escapes a double
+            # quote in a reference name even with QUOTE_NONE
+            outf.write('\t'.join(SYLPH_TOP_HITS_HEADER) + '\n')
             for sample in sorted(rows_by_sample):
                 ranked = sorted(rows_by_sample[sample],
                                 key=lambda r: (r['_ani'], r['_cov']), reverse=True)
                 if top_n:
                     ranked = ranked[:top_n]
-                writer.writerows(ranked)
+                for row in ranked:
+                    outf.write('\t'.join(
+                        str(row[col]) for col in SYLPH_TOP_HITS_HEADER) + '\n')
         return output
 
     # -------------------------------------------------------------- taxonomy
@@ -893,6 +967,13 @@ class Sylph(core.Tool):
             raise ValueError(
                 'Specify at most one of taxonomy_dir or taxonomy_config')
 
+        missing_paths = [name for name in taxonomy_metadata
+                         if not os.path.exists(name)
+                         and (os.sep in str(name) or str(name).endswith(('.tsv', '.tsv.gz')))]
+        if missing_paths:
+            raise FileNotFoundError(
+                f'Custom taxonomy metadata file(s) not found: {missing_paths}')
+
         prebuilt = [name for name in taxonomy_metadata if not os.path.exists(name)]
         if prebuilt and not (taxonomy_dir or taxonomy_config):
             raise ValueError(
@@ -932,10 +1013,17 @@ class Sylph(core.Tool):
                 tmp_config = util_file.mkstempfname('.sylph-tax-config.json')
                 config = {'taxonomy_dir': os.path.abspath(taxonomy_dir)}
                 version = self.tax_version()
-                if version:
-                    # sylph-tax compares this against its own version and
-                    # fails to load the config outright when it is absent
-                    config['version'] = version
+                if not version:
+                    # sylph-tax reads config['version'] unconditionally and
+                    # refuses a file without it, so a config written now would
+                    # fail with a message pointing at the config rather than at
+                    # the tool that could not report its version
+                    raise RuntimeError(
+                        f'Could not determine the {TAX_TOOL_NAME} version, which its '
+                        'config file must record. Check that it runs: '
+                        f'`{TAX_TOOL_NAME} --version`. Alternatively pass '
+                        '--taxonomy_config with a config it wrote itself.')
+                config['version'] = version
                 with open(tmp_config, 'wt') as outf:
                     json.dump(config, outf)
                 env['SYLPH_TAXONOMY_CONFIG'] = tmp_config

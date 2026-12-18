@@ -412,8 +412,8 @@ not need special-case “no output produced” handling for empty samples.
 reference genome's k-mer sketch is contained in a sample's **reads**, and
 reports an ANI corrected for low coverage. The wrapper is
 `classify/sylph.py`, with CLI entry points `sylph`, `sylph_query`,
-`sylph_build`, `sylph_sketch`, `sylph_tax`, `sylph_kreport` and
-`sylph_top_hits` in `metagenomics.py`.
+`sylph_build`, `sylph_convert_db`, `sylph_sketch`, `sylph_tax`,
+`sylph_kreport` and `sylph_top_hits` in `metagenomics.py`.
 
 ### Containment versus alignment, and why skani stays
 
@@ -555,16 +555,35 @@ names cannot be predicted by a workflow; `sylph_sketch --outSketchPaths`
 writes a `sample<TAB>path` manifest so the sketch/profile split stays
 declarable.
 
-### Reading sketch parameters cheaply
+### Reading sketch parameters, and what it costs
 
 `sylph inspect` on a database also lists every genome it holds — IMG/VR 4.1 is
-~2.9M vOTUs — so parsing its YAML whole to read `c` and `k` would be ruinous
-on a real database. `sketch_params()` therefore streams `sylph inspect`'s
-stdout and keeps only each entry's top-level scalars, skipping nested blocks
-such as `genome_files:` without parsing them. `inspect()` itself still returns
-the full structure for callers that want it. A database format `inspect`
-cannot read downgrades to a warning rather than refusing to profile at all;
-two-stage `.syl2db` databases are readable and are checked like any other.
+~2.9M vOTUs — so parsing its YAML whole to read `c` and `k` would exhaust
+memory on a real database. `sketch_params()` therefore streams `sylph
+inspect`'s stdout and keeps only each entry's top-level scalars, skipping
+nested blocks such as `genome_files:` without parsing them. `inspect()` itself
+still returns the full structure for callers that want it.
+
+That bounds the memory but **not** the time: `inspect` still loads the whole
+database and serializes every genome in it, so validating before profiling
+loads a large database twice. The check is worth that on the databases we
+expect, because the failure it catches is silent, but it is not free — pass
+`--skip_param_check` to trade the check away on a very large database, and
+accept that an incompatible `-c`/`-k` pair then yields an empty table rather
+than an error.
+
+A sketch format `inspect` cannot read downgrades to a warning rather than
+refusing to profile at all; two-stage `.syl2db` databases are readable and are
+checked like any other.
+
+### A sketch's sample name cannot be changed after the fact
+
+`Sample_file` for a pre-made `.sylsp` comes from the `-S` value baked in when
+it was sketched, so `--sampleNames` cannot rename it. `_resolve_sample_names()`
+reads each sketch's recorded name and uses that as the split key, and rejects
+an explicit name that disagrees with it — otherwise the split would look for
+rows under a name sylph never wrote and fail with a confusing message after
+the profiling work was already done.
 
 ### Open questions deferred to #1166
 
