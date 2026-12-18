@@ -29,7 +29,7 @@ ARG MAMBA_DOCKERFILE_ACTIVATE=1
 # and pip packages. That is the fix for a CVE whose upstream fix is already
 # published but is not reaching us because of a cached layer; the bumped value
 # records in git history when, and the PR records why.
-ARG REBUILD_EPOCH=2026-12-09T15:30:00Z
+ARG REBUILD_EPOCH=2026-12-18T09:12:34Z
 
 USER root
 
