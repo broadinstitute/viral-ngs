@@ -202,7 +202,8 @@ jobs:
           path: ${{ runner.temp }}/ci-image.tar
           if-no-files-found: error
           compression-level: 0  # layers are already gzip-compressed
-          retention-days: 1
+          # Long enough to re-run failed test/scan jobs on a later day
+          retention-days: 3
           overwrite: true
 
   # Build baseimage for ARM64 (native runner)
@@ -254,7 +255,8 @@ jobs:
           path: ${{ runner.temp }}/ci-image.tar
           if-no-files-found: error
           compression-level: 0  # layers are already gzip-compressed
-          retention-days: 1
+          # Long enough to re-run failed test/scan jobs on a later day
+          retention-days: 3
           overwrite: true
 
   # Create multi-arch manifest for baseimage
@@ -389,7 +391,8 @@ jobs:
           path: ${{ runner.temp }}/ci-image.tar
           if-no-files-found: error
           compression-level: 0  # layers are already gzip-compressed
-          retention-days: 1
+          # Long enough to re-run failed test/scan jobs on a later day
+          retention-days: 3
           overwrite: true
 
   # Build core for ARM64 (depends on baseimage-arm64, not manifest)
@@ -457,7 +460,8 @@ jobs:
           path: ${{ runner.temp }}/ci-image.tar
           if-no-files-found: error
           compression-level: 0  # layers are already gzip-compressed
-          retention-days: 1
+          # Long enough to re-run failed test/scan jobs on a later day
+          retention-days: 3
           overwrite: true
 
   # Create multi-arch manifest for core
@@ -590,7 +594,8 @@ jobs:
           path: ${{ runner.temp }}/ci-image.tar
           if-no-files-found: error
           compression-level: 0  # layers are already gzip-compressed
-          retention-days: 1
+          # Long enough to re-run failed test/scan jobs on a later day
+          retention-days: 3
           overwrite: true
 
   # Build assemble for ARM64
@@ -658,7 +663,8 @@ jobs:
           path: ${{ runner.temp }}/ci-image.tar
           if-no-files-found: error
           compression-level: 0  # layers are already gzip-compressed
-          retention-days: 1
+          # Long enough to re-run failed test/scan jobs on a later day
+          retention-days: 3
           overwrite: true
 
   # Create multi-arch manifest for assemble
@@ -791,7 +797,8 @@ jobs:
           path: ${{ runner.temp }}/ci-image.tar
           if-no-files-found: error
           compression-level: 0  # layers are already gzip-compressed
-          retention-days: 1
+          # Long enough to re-run failed test/scan jobs on a later day
+          retention-days: 3
           overwrite: true
 
   # Build classify for ARM64
@@ -859,7 +866,8 @@ jobs:
           path: ${{ runner.temp }}/ci-image.tar
           if-no-files-found: error
           compression-level: 0  # layers are already gzip-compressed
-          retention-days: 1
+          # Long enough to re-run failed test/scan jobs on a later day
+          retention-days: 3
           overwrite: true
 
   # Create multi-arch manifest for classify
@@ -992,7 +1000,8 @@ jobs:
           path: ${{ runner.temp }}/ci-image.tar
           if-no-files-found: error
           compression-level: 0  # layers are already gzip-compressed
-          retention-days: 1
+          # Long enough to re-run failed test/scan jobs on a later day
+          retention-days: 3
           overwrite: true
 
   # Build phylo for ARM64
@@ -1060,7 +1069,8 @@ jobs:
           path: ${{ runner.temp }}/ci-image.tar
           if-no-files-found: error
           compression-level: 0  # layers are already gzip-compressed
-          retention-days: 1
+          # Long enough to re-run failed test/scan jobs on a later day
+          retention-days: 3
           overwrite: true
 
   # Create multi-arch manifest for phylo
@@ -1193,7 +1203,8 @@ jobs:
           path: ${{ runner.temp }}/ci-image.tar
           if-no-files-found: error
           compression-level: 0  # layers are already gzip-compressed
-          retention-days: 1
+          # Long enough to re-run failed test/scan jobs on a later day
+          retention-days: 3
           overwrite: true
 
   # Build mega for ARM64
@@ -1261,7 +1272,8 @@ jobs:
           path: ${{ runner.temp }}/ci-image.tar
           if-no-files-found: error
           compression-level: 0  # layers are already gzip-compressed
-          retention-days: 1
+          # Long enough to re-run failed test/scan jobs on a later day
+          retention-days: 3
           overwrite: true
 
   # Create multi-arch manifest for mega
@@ -1899,6 +1911,10 @@ jobs:
   all-tests-pass:
     if: always()
     needs:
+      # Every test job needs paths-filter and get-version without always(): if
+      # either fails, all tests are skipped, so they must succeed too.
+      - paths-filter
+      - get-version
       # Every image, not just the tested ones: a build that fails skips its manifest
       # and the scans, and GitHub counts a skipped required check as passing. This
       # job is the one place a broken build is guaranteed to turn the PR red.
@@ -1928,14 +1944,14 @@ jobs:
           # never built. Before #1153 this job only looked for failure/cancelled, so a
           # run whose builds all failed (every test skipped) reported success.
           #
-          # Rule: every test is success or skipped, AND every create-manifest job
-          # succeeded. A broken build chain fails or skips its manifest, and that
-          # fails this check.
+          # Rule: every test is success or skipped, AND every other job listed
+          # (paths-filter, get-version, the create-manifest jobs) succeeded. A broken
+          # build chain fails or skips its manifest, and that fails this check.
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           bad=$(echo "$NEEDS" | jq -r '
             to_entries[]
             | select(
-                (.key | startswith("create-manifest-")) and .value.result != "success"
+                (.key | startswith("test-") | not) and .value.result != "success"
                 or
                 (.key | startswith("test-")) and (.value.result | IN("success", "skipped") | not)
               )
