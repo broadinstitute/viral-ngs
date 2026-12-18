@@ -85,6 +85,10 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       image-tag-prefix: ${{ steps.image-tag.outputs.prefix }}
+      # 'true' for a pull_request from a fork. Its GITHUB_TOKEN is read-only, so it
+      # cannot push images or cache to GHCR. Its jobs hand images to each other as
+      # workflow artifacts instead (see #1153 and .github/actions/load-ci-image).
+      is-fork: ${{ steps.fork.outputs.is-fork }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -132,6 +136,18 @@ jobs:
           echo "prefix=${PREFIX}" >> $GITHUB_OUTPUT
           echo "Image tag prefix: ${PREFIX}"
 
+      - name: Detect fork pull request
+        id: fork
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          if [[ "${{ github.event_name }}" == "pull_request" && "$HEAD_REPO" != "${{ github.repository }}" ]]; then
+            echo "is-fork=true" >> $GITHUB_OUTPUT
+            echo "::notice::Fork PR from ${HEAD_REPO}: images pass between jobs as artifacts; nothing is pushed to GHCR"
+          else
+            echo "is-fork=false" >> $GITHUB_OUTPUT
+          fi
+
   # ============================================================================
   # BASEIMAGE BUILD JOBS - Native multi-arch builds (no QEMU)
   # AMD64 and ARM64 build in parallel on native runners, then combined
@@ -151,6 +167,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
+      - name: Free up disk space (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/free-disk-space
+
       - name: Setup Docker build environment
         uses: ./.github/actions/setup-docker-build
         with:
@@ -166,12 +186,24 @@ jobs:
           platforms: linux/amd64
           provenance: false
           sbom: false
-          outputs: type=image,push=true,oci-mediatypes=false
+          # Fork PRs cannot push (read-only token, #1153): write a tarball for the artifact handoff
+          outputs: ${{ needs.get-version.outputs.is-fork == 'true' && format('type=docker,dest={0}/ci-image.tar', runner.temp) || 'type=image,push=true,oci-mediatypes=false' }}
           tags: ${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-baseimage-amd64
           cache-from: |
             type=registry,ref=${{ env.GHCR_REPO }}:cache-baseimage-amd64-${{ needs.get-version.outputs.image-tag-prefix }}
             type=registry,ref=${{ env.GHCR_REPO }}:cache-baseimage-amd64-main
-          cache-to: type=registry,ref=${{ env.GHCR_REPO }}:cache-baseimage-amd64-${{ needs.get-version.outputs.image-tag-prefix }},mode=max
+          cache-to: ${{ needs.get-version.outputs.is-fork != 'true' && format('type=registry,ref={0}:cache-baseimage-amd64-{1},mode=max', env.GHCR_REPO, needs.get-version.outputs.image-tag-prefix) || '' }}
+
+      - name: Upload image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-image-baseimage-amd64
+          path: ${{ runner.temp }}/ci-image.tar
+          if-no-files-found: error
+          compression-level: 0  # layers are already gzip-compressed
+          retention-days: 1
+          overwrite: true
 
   # Build baseimage for ARM64 (native runner)
   build-baseimage-arm64:
@@ -186,6 +218,10 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+
+      - name: Free up disk space (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/free-disk-space
 
       - name: Setup Docker build environment
         uses: ./.github/actions/setup-docker-build
@@ -202,12 +238,24 @@ jobs:
           platforms: linux/arm64
           provenance: false
           sbom: false
-          outputs: type=image,push=true,oci-mediatypes=false
+          # Fork PRs cannot push (read-only token, #1153): write a tarball for the artifact handoff
+          outputs: ${{ needs.get-version.outputs.is-fork == 'true' && format('type=docker,dest={0}/ci-image.tar', runner.temp) || 'type=image,push=true,oci-mediatypes=false' }}
           tags: ${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-baseimage-arm64
           cache-from: |
             type=registry,ref=${{ env.GHCR_REPO }}:cache-baseimage-arm64-${{ needs.get-version.outputs.image-tag-prefix }}
             type=registry,ref=${{ env.GHCR_REPO }}:cache-baseimage-arm64-main
-          cache-to: type=registry,ref=${{ env.GHCR_REPO }}:cache-baseimage-arm64-${{ needs.get-version.outputs.image-tag-prefix }},mode=max
+          cache-to: ${{ needs.get-version.outputs.is-fork != 'true' && format('type=registry,ref={0}:cache-baseimage-arm64-{1},mode=max', env.GHCR_REPO, needs.get-version.outputs.image-tag-prefix) || '' }}
+
+      - name: Upload image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-image-baseimage-arm64
+          path: ${{ runner.temp }}/ci-image.tar
+          if-no-files-found: error
+          compression-level: 0  # layers are already gzip-compressed
+          retention-days: 1
+          overwrite: true
 
   # Create multi-arch manifest for baseimage
   create-manifest-baseimage:
@@ -224,6 +272,7 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Setup Docker build environment
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: ./.github/actions/setup-docker-build
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -234,6 +283,7 @@ jobs:
         run: echo "tag=${{ needs.get-version.outputs.image-tag-prefix }}-baseimage" >> $GITHUB_OUTPUT
 
       - name: Create multi-arch manifest
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: ./.github/actions/create-manifest
         with:
           ghcr-repo: ${{ env.GHCR_REPO }}
@@ -288,11 +338,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
+      - name: Free up disk space (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/free-disk-space
+
       - name: Setup Docker build environment
         uses: ./.github/actions/setup-docker-build
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           checkout: 'false'
+
+      # Fork PRs cannot pull the parent from GHCR (it was never pushed), so it
+      # arrives as an artifact and is passed in as a named build context.
+      - name: Load parent image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/load-ci-image
+        with:
+          name: ci-image-baseimage-amd64
+          mode: context
+          context-dir: ${{ runner.temp }}/ci-parent
 
       - name: Build and push (amd64)
         id: build
@@ -303,8 +367,10 @@ jobs:
           platforms: linux/amd64
           provenance: false
           sbom: false
-          outputs: type=image,push=true,oci-mediatypes=false
+          # Fork PRs cannot push (read-only token, #1153): write a tarball for the artifact handoff
+          outputs: ${{ needs.get-version.outputs.is-fork == 'true' && format('type=docker,dest={0}/ci-image.tar', runner.temp) || 'type=image,push=true,oci-mediatypes=false' }}
           tags: ${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-core-amd64
+          build-contexts: ${{ needs.get-version.outputs.is-fork == 'true' && format('{0}:{1}-baseimage-amd64=oci-layout://{2}/ci-parent', env.GHCR_REPO, needs.get-version.outputs.image-tag-prefix, runner.temp) || '' }}
           build-args: |
             BASEIMAGE=${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-baseimage-amd64
             VERSION=${{ needs.get-version.outputs.version }}
@@ -313,7 +379,18 @@ jobs:
             type=registry,ref=${{ env.GHCR_REPO }}:cache-core-amd64-main
             type=registry,ref=${{ env.GHCR_REPO }}:cache-baseimage-amd64-${{ needs.get-version.outputs.image-tag-prefix }}
             type=registry,ref=${{ env.GHCR_REPO }}:cache-baseimage-amd64-main
-          cache-to: type=registry,ref=${{ env.GHCR_REPO }}:cache-core-amd64-${{ needs.get-version.outputs.image-tag-prefix }},mode=max
+          cache-to: ${{ needs.get-version.outputs.is-fork != 'true' && format('type=registry,ref={0}:cache-core-amd64-{1},mode=max', env.GHCR_REPO, needs.get-version.outputs.image-tag-prefix) || '' }}
+
+      - name: Upload image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-image-core-amd64
+          path: ${{ runner.temp }}/ci-image.tar
+          if-no-files-found: error
+          compression-level: 0  # layers are already gzip-compressed
+          retention-days: 1
+          overwrite: true
 
   # Build core for ARM64 (depends on baseimage-arm64, not manifest)
   build-core-arm64:
@@ -329,11 +406,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
+      - name: Free up disk space (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/free-disk-space
+
       - name: Setup Docker build environment
         uses: ./.github/actions/setup-docker-build
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           checkout: 'false'
+
+      # Fork PRs cannot pull the parent from GHCR (it was never pushed), so it
+      # arrives as an artifact and is passed in as a named build context.
+      - name: Load parent image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/load-ci-image
+        with:
+          name: ci-image-baseimage-arm64
+          mode: context
+          context-dir: ${{ runner.temp }}/ci-parent
 
       - name: Build and push (arm64)
         id: build
@@ -344,8 +435,10 @@ jobs:
           platforms: linux/arm64
           provenance: false
           sbom: false
-          outputs: type=image,push=true,oci-mediatypes=false
+          # Fork PRs cannot push (read-only token, #1153): write a tarball for the artifact handoff
+          outputs: ${{ needs.get-version.outputs.is-fork == 'true' && format('type=docker,dest={0}/ci-image.tar', runner.temp) || 'type=image,push=true,oci-mediatypes=false' }}
           tags: ${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-core-arm64
+          build-contexts: ${{ needs.get-version.outputs.is-fork == 'true' && format('{0}:{1}-baseimage-arm64=oci-layout://{2}/ci-parent', env.GHCR_REPO, needs.get-version.outputs.image-tag-prefix, runner.temp) || '' }}
           build-args: |
             BASEIMAGE=${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-baseimage-arm64
             VERSION=${{ needs.get-version.outputs.version }}
@@ -354,7 +447,18 @@ jobs:
             type=registry,ref=${{ env.GHCR_REPO }}:cache-core-arm64-main
             type=registry,ref=${{ env.GHCR_REPO }}:cache-baseimage-arm64-${{ needs.get-version.outputs.image-tag-prefix }}
             type=registry,ref=${{ env.GHCR_REPO }}:cache-baseimage-arm64-main
-          cache-to: type=registry,ref=${{ env.GHCR_REPO }}:cache-core-arm64-${{ needs.get-version.outputs.image-tag-prefix }},mode=max
+          cache-to: ${{ needs.get-version.outputs.is-fork != 'true' && format('type=registry,ref={0}:cache-core-arm64-{1},mode=max', env.GHCR_REPO, needs.get-version.outputs.image-tag-prefix) || '' }}
+
+      - name: Upload image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-image-core-arm64
+          path: ${{ runner.temp }}/ci-image.tar
+          if-no-files-found: error
+          compression-level: 0  # layers are already gzip-compressed
+          retention-days: 1
+          overwrite: true
 
   # Create multi-arch manifest for core
   create-manifest-core:
@@ -371,6 +475,7 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Setup Docker build environment
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: ./.github/actions/setup-docker-build
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -381,6 +486,7 @@ jobs:
         run: echo "tag=${{ needs.get-version.outputs.image-tag-prefix }}-core" >> $GITHUB_OUTPUT
 
       - name: Create multi-arch manifest
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: ./.github/actions/create-manifest
         with:
           ghcr-repo: ${{ env.GHCR_REPO }}
@@ -433,11 +539,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
+      - name: Free up disk space (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/free-disk-space
+
       - name: Setup Docker build environment
         uses: ./.github/actions/setup-docker-build
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           checkout: 'false'
+
+      # Fork PRs cannot pull the parent from GHCR (it was never pushed), so it
+      # arrives as an artifact and is passed in as a named build context.
+      - name: Load parent image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/load-ci-image
+        with:
+          name: ci-image-core-amd64
+          mode: context
+          context-dir: ${{ runner.temp }}/ci-parent
 
       - name: Build and push (amd64)
         id: build
@@ -448,8 +568,10 @@ jobs:
           platforms: linux/amd64
           provenance: false
           sbom: false
-          outputs: type=image,push=true,oci-mediatypes=false
+          # Fork PRs cannot push (read-only token, #1153): write a tarball for the artifact handoff
+          outputs: ${{ needs.get-version.outputs.is-fork == 'true' && format('type=docker,dest={0}/ci-image.tar', runner.temp) || 'type=image,push=true,oci-mediatypes=false' }}
           tags: ${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-assemble-amd64
+          build-contexts: ${{ needs.get-version.outputs.is-fork == 'true' && format('{0}:{1}-core-amd64=oci-layout://{2}/ci-parent', env.GHCR_REPO, needs.get-version.outputs.image-tag-prefix, runner.temp) || '' }}
           build-args: |
             BASEIMAGE=${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-core-amd64
             VERSION=${{ needs.get-version.outputs.version }}
@@ -458,7 +580,18 @@ jobs:
             type=registry,ref=${{ env.GHCR_REPO }}:cache-assemble-amd64-main
             type=registry,ref=${{ env.GHCR_REPO }}:cache-core-amd64-${{ needs.get-version.outputs.image-tag-prefix }}
             type=registry,ref=${{ env.GHCR_REPO }}:cache-core-amd64-main
-          cache-to: type=registry,ref=${{ env.GHCR_REPO }}:cache-assemble-amd64-${{ needs.get-version.outputs.image-tag-prefix }},mode=max
+          cache-to: ${{ needs.get-version.outputs.is-fork != 'true' && format('type=registry,ref={0}:cache-assemble-amd64-{1},mode=max', env.GHCR_REPO, needs.get-version.outputs.image-tag-prefix) || '' }}
+
+      - name: Upload image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-image-assemble-amd64
+          path: ${{ runner.temp }}/ci-image.tar
+          if-no-files-found: error
+          compression-level: 0  # layers are already gzip-compressed
+          retention-days: 1
+          overwrite: true
 
   # Build assemble for ARM64
   build-assemble-arm64:
@@ -474,11 +607,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
+      - name: Free up disk space (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/free-disk-space
+
       - name: Setup Docker build environment
         uses: ./.github/actions/setup-docker-build
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           checkout: 'false'
+
+      # Fork PRs cannot pull the parent from GHCR (it was never pushed), so it
+      # arrives as an artifact and is passed in as a named build context.
+      - name: Load parent image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/load-ci-image
+        with:
+          name: ci-image-core-arm64
+          mode: context
+          context-dir: ${{ runner.temp }}/ci-parent
 
       - name: Build and push (arm64)
         id: build
@@ -489,8 +636,10 @@ jobs:
           platforms: linux/arm64
           provenance: false
           sbom: false
-          outputs: type=image,push=true,oci-mediatypes=false
+          # Fork PRs cannot push (read-only token, #1153): write a tarball for the artifact handoff
+          outputs: ${{ needs.get-version.outputs.is-fork == 'true' && format('type=docker,dest={0}/ci-image.tar', runner.temp) || 'type=image,push=true,oci-mediatypes=false' }}
           tags: ${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-assemble-arm64
+          build-contexts: ${{ needs.get-version.outputs.is-fork == 'true' && format('{0}:{1}-core-arm64=oci-layout://{2}/ci-parent', env.GHCR_REPO, needs.get-version.outputs.image-tag-prefix, runner.temp) || '' }}
           build-args: |
             BASEIMAGE=${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-core-arm64
             VERSION=${{ needs.get-version.outputs.version }}
@@ -499,7 +648,18 @@ jobs:
             type=registry,ref=${{ env.GHCR_REPO }}:cache-assemble-arm64-main
             type=registry,ref=${{ env.GHCR_REPO }}:cache-core-arm64-${{ needs.get-version.outputs.image-tag-prefix }}
             type=registry,ref=${{ env.GHCR_REPO }}:cache-core-arm64-main
-          cache-to: type=registry,ref=${{ env.GHCR_REPO }}:cache-assemble-arm64-${{ needs.get-version.outputs.image-tag-prefix }},mode=max
+          cache-to: ${{ needs.get-version.outputs.is-fork != 'true' && format('type=registry,ref={0}:cache-assemble-arm64-{1},mode=max', env.GHCR_REPO, needs.get-version.outputs.image-tag-prefix) || '' }}
+
+      - name: Upload image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-image-assemble-arm64
+          path: ${{ runner.temp }}/ci-image.tar
+          if-no-files-found: error
+          compression-level: 0  # layers are already gzip-compressed
+          retention-days: 1
+          overwrite: true
 
   # Create multi-arch manifest for assemble
   create-manifest-assemble:
@@ -516,6 +676,7 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Setup Docker build environment
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: ./.github/actions/setup-docker-build
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -526,6 +687,7 @@ jobs:
         run: echo "tag=${{ needs.get-version.outputs.image-tag-prefix }}-assemble" >> $GITHUB_OUTPUT
 
       - name: Create multi-arch manifest
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: ./.github/actions/create-manifest
         with:
           ghcr-repo: ${{ env.GHCR_REPO }}
@@ -578,11 +740,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
+      - name: Free up disk space (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/free-disk-space
+
       - name: Setup Docker build environment
         uses: ./.github/actions/setup-docker-build
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           checkout: 'false'
+
+      # Fork PRs cannot pull the parent from GHCR (it was never pushed), so it
+      # arrives as an artifact and is passed in as a named build context.
+      - name: Load parent image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/load-ci-image
+        with:
+          name: ci-image-core-amd64
+          mode: context
+          context-dir: ${{ runner.temp }}/ci-parent
 
       - name: Build and push (amd64)
         id: build
@@ -593,8 +769,10 @@ jobs:
           platforms: linux/amd64
           provenance: false
           sbom: false
-          outputs: type=image,push=true,oci-mediatypes=false
+          # Fork PRs cannot push (read-only token, #1153): write a tarball for the artifact handoff
+          outputs: ${{ needs.get-version.outputs.is-fork == 'true' && format('type=docker,dest={0}/ci-image.tar', runner.temp) || 'type=image,push=true,oci-mediatypes=false' }}
           tags: ${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-classify-amd64
+          build-contexts: ${{ needs.get-version.outputs.is-fork == 'true' && format('{0}:{1}-core-amd64=oci-layout://{2}/ci-parent', env.GHCR_REPO, needs.get-version.outputs.image-tag-prefix, runner.temp) || '' }}
           build-args: |
             BASEIMAGE=${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-core-amd64
             VERSION=${{ needs.get-version.outputs.version }}
@@ -603,7 +781,18 @@ jobs:
             type=registry,ref=${{ env.GHCR_REPO }}:cache-classify-amd64-main
             type=registry,ref=${{ env.GHCR_REPO }}:cache-core-amd64-${{ needs.get-version.outputs.image-tag-prefix }}
             type=registry,ref=${{ env.GHCR_REPO }}:cache-core-amd64-main
-          cache-to: type=registry,ref=${{ env.GHCR_REPO }}:cache-classify-amd64-${{ needs.get-version.outputs.image-tag-prefix }},mode=max
+          cache-to: ${{ needs.get-version.outputs.is-fork != 'true' && format('type=registry,ref={0}:cache-classify-amd64-{1},mode=max', env.GHCR_REPO, needs.get-version.outputs.image-tag-prefix) || '' }}
+
+      - name: Upload image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-image-classify-amd64
+          path: ${{ runner.temp }}/ci-image.tar
+          if-no-files-found: error
+          compression-level: 0  # layers are already gzip-compressed
+          retention-days: 1
+          overwrite: true
 
   # Build classify for ARM64
   build-classify-arm64:
@@ -619,11 +808,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
+      - name: Free up disk space (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/free-disk-space
+
       - name: Setup Docker build environment
         uses: ./.github/actions/setup-docker-build
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           checkout: 'false'
+
+      # Fork PRs cannot pull the parent from GHCR (it was never pushed), so it
+      # arrives as an artifact and is passed in as a named build context.
+      - name: Load parent image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/load-ci-image
+        with:
+          name: ci-image-core-arm64
+          mode: context
+          context-dir: ${{ runner.temp }}/ci-parent
 
       - name: Build and push (arm64)
         id: build
@@ -634,8 +837,10 @@ jobs:
           platforms: linux/arm64
           provenance: false
           sbom: false
-          outputs: type=image,push=true,oci-mediatypes=false
+          # Fork PRs cannot push (read-only token, #1153): write a tarball for the artifact handoff
+          outputs: ${{ needs.get-version.outputs.is-fork == 'true' && format('type=docker,dest={0}/ci-image.tar', runner.temp) || 'type=image,push=true,oci-mediatypes=false' }}
           tags: ${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-classify-arm64
+          build-contexts: ${{ needs.get-version.outputs.is-fork == 'true' && format('{0}:{1}-core-arm64=oci-layout://{2}/ci-parent', env.GHCR_REPO, needs.get-version.outputs.image-tag-prefix, runner.temp) || '' }}
           build-args: |
             BASEIMAGE=${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-core-arm64
             VERSION=${{ needs.get-version.outputs.version }}
@@ -644,7 +849,18 @@ jobs:
             type=registry,ref=${{ env.GHCR_REPO }}:cache-classify-arm64-main
             type=registry,ref=${{ env.GHCR_REPO }}:cache-core-arm64-${{ needs.get-version.outputs.image-tag-prefix }}
             type=registry,ref=${{ env.GHCR_REPO }}:cache-core-arm64-main
-          cache-to: type=registry,ref=${{ env.GHCR_REPO }}:cache-classify-arm64-${{ needs.get-version.outputs.image-tag-prefix }},mode=max
+          cache-to: ${{ needs.get-version.outputs.is-fork != 'true' && format('type=registry,ref={0}:cache-classify-arm64-{1},mode=max', env.GHCR_REPO, needs.get-version.outputs.image-tag-prefix) || '' }}
+
+      - name: Upload image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-image-classify-arm64
+          path: ${{ runner.temp }}/ci-image.tar
+          if-no-files-found: error
+          compression-level: 0  # layers are already gzip-compressed
+          retention-days: 1
+          overwrite: true
 
   # Create multi-arch manifest for classify
   create-manifest-classify:
@@ -661,6 +877,7 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Setup Docker build environment
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: ./.github/actions/setup-docker-build
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -671,6 +888,7 @@ jobs:
         run: echo "tag=${{ needs.get-version.outputs.image-tag-prefix }}-classify" >> $GITHUB_OUTPUT
 
       - name: Create multi-arch manifest
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: ./.github/actions/create-manifest
         with:
           ghcr-repo: ${{ env.GHCR_REPO }}
@@ -723,11 +941,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
+      - name: Free up disk space (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/free-disk-space
+
       - name: Setup Docker build environment
         uses: ./.github/actions/setup-docker-build
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           checkout: 'false'
+
+      # Fork PRs cannot pull the parent from GHCR (it was never pushed), so it
+      # arrives as an artifact and is passed in as a named build context.
+      - name: Load parent image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/load-ci-image
+        with:
+          name: ci-image-core-amd64
+          mode: context
+          context-dir: ${{ runner.temp }}/ci-parent
 
       - name: Build and push (amd64)
         id: build
@@ -738,8 +970,10 @@ jobs:
           platforms: linux/amd64
           provenance: false
           sbom: false
-          outputs: type=image,push=true,oci-mediatypes=false
+          # Fork PRs cannot push (read-only token, #1153): write a tarball for the artifact handoff
+          outputs: ${{ needs.get-version.outputs.is-fork == 'true' && format('type=docker,dest={0}/ci-image.tar', runner.temp) || 'type=image,push=true,oci-mediatypes=false' }}
           tags: ${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-phylo-amd64
+          build-contexts: ${{ needs.get-version.outputs.is-fork == 'true' && format('{0}:{1}-core-amd64=oci-layout://{2}/ci-parent', env.GHCR_REPO, needs.get-version.outputs.image-tag-prefix, runner.temp) || '' }}
           build-args: |
             BASEIMAGE=${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-core-amd64
             VERSION=${{ needs.get-version.outputs.version }}
@@ -748,7 +982,18 @@ jobs:
             type=registry,ref=${{ env.GHCR_REPO }}:cache-phylo-amd64-main
             type=registry,ref=${{ env.GHCR_REPO }}:cache-core-amd64-${{ needs.get-version.outputs.image-tag-prefix }}
             type=registry,ref=${{ env.GHCR_REPO }}:cache-core-amd64-main
-          cache-to: type=registry,ref=${{ env.GHCR_REPO }}:cache-phylo-amd64-${{ needs.get-version.outputs.image-tag-prefix }},mode=max
+          cache-to: ${{ needs.get-version.outputs.is-fork != 'true' && format('type=registry,ref={0}:cache-phylo-amd64-{1},mode=max', env.GHCR_REPO, needs.get-version.outputs.image-tag-prefix) || '' }}
+
+      - name: Upload image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-image-phylo-amd64
+          path: ${{ runner.temp }}/ci-image.tar
+          if-no-files-found: error
+          compression-level: 0  # layers are already gzip-compressed
+          retention-days: 1
+          overwrite: true
 
   # Build phylo for ARM64
   build-phylo-arm64:
@@ -764,11 +1009,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
+      - name: Free up disk space (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/free-disk-space
+
       - name: Setup Docker build environment
         uses: ./.github/actions/setup-docker-build
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           checkout: 'false'
+
+      # Fork PRs cannot pull the parent from GHCR (it was never pushed), so it
+      # arrives as an artifact and is passed in as a named build context.
+      - name: Load parent image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/load-ci-image
+        with:
+          name: ci-image-core-arm64
+          mode: context
+          context-dir: ${{ runner.temp }}/ci-parent
 
       - name: Build and push (arm64)
         id: build
@@ -779,8 +1038,10 @@ jobs:
           platforms: linux/arm64
           provenance: false
           sbom: false
-          outputs: type=image,push=true,oci-mediatypes=false
+          # Fork PRs cannot push (read-only token, #1153): write a tarball for the artifact handoff
+          outputs: ${{ needs.get-version.outputs.is-fork == 'true' && format('type=docker,dest={0}/ci-image.tar', runner.temp) || 'type=image,push=true,oci-mediatypes=false' }}
           tags: ${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-phylo-arm64
+          build-contexts: ${{ needs.get-version.outputs.is-fork == 'true' && format('{0}:{1}-core-arm64=oci-layout://{2}/ci-parent', env.GHCR_REPO, needs.get-version.outputs.image-tag-prefix, runner.temp) || '' }}
           build-args: |
             BASEIMAGE=${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-core-arm64
             VERSION=${{ needs.get-version.outputs.version }}
@@ -789,7 +1050,18 @@ jobs:
             type=registry,ref=${{ env.GHCR_REPO }}:cache-phylo-arm64-main
             type=registry,ref=${{ env.GHCR_REPO }}:cache-core-arm64-${{ needs.get-version.outputs.image-tag-prefix }}
             type=registry,ref=${{ env.GHCR_REPO }}:cache-core-arm64-main
-          cache-to: type=registry,ref=${{ env.GHCR_REPO }}:cache-phylo-arm64-${{ needs.get-version.outputs.image-tag-prefix }},mode=max
+          cache-to: ${{ needs.get-version.outputs.is-fork != 'true' && format('type=registry,ref={0}:cache-phylo-arm64-{1},mode=max', env.GHCR_REPO, needs.get-version.outputs.image-tag-prefix) || '' }}
+
+      - name: Upload image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-image-phylo-arm64
+          path: ${{ runner.temp }}/ci-image.tar
+          if-no-files-found: error
+          compression-level: 0  # layers are already gzip-compressed
+          retention-days: 1
+          overwrite: true
 
   # Create multi-arch manifest for phylo
   create-manifest-phylo:
@@ -806,6 +1078,7 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Setup Docker build environment
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: ./.github/actions/setup-docker-build
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -816,6 +1089,7 @@ jobs:
         run: echo "tag=${{ needs.get-version.outputs.image-tag-prefix }}-phylo" >> $GITHUB_OUTPUT
 
       - name: Create multi-arch manifest
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: ./.github/actions/create-manifest
         with:
           ghcr-repo: ${{ env.GHCR_REPO }}
@@ -868,11 +1142,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
+      - name: Free up disk space (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/free-disk-space
+
       - name: Setup Docker build environment
         uses: ./.github/actions/setup-docker-build
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           checkout: 'false'
+
+      # Fork PRs cannot pull the parent from GHCR (it was never pushed), so it
+      # arrives as an artifact and is passed in as a named build context.
+      - name: Load parent image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/load-ci-image
+        with:
+          name: ci-image-core-amd64
+          mode: context
+          context-dir: ${{ runner.temp }}/ci-parent
 
       - name: Build and push (amd64)
         id: build
@@ -883,8 +1171,10 @@ jobs:
           platforms: linux/amd64
           provenance: false
           sbom: false
-          outputs: type=image,push=true,oci-mediatypes=false
+          # Fork PRs cannot push (read-only token, #1153): write a tarball for the artifact handoff
+          outputs: ${{ needs.get-version.outputs.is-fork == 'true' && format('type=docker,dest={0}/ci-image.tar', runner.temp) || 'type=image,push=true,oci-mediatypes=false' }}
           tags: ${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-mega-amd64
+          build-contexts: ${{ needs.get-version.outputs.is-fork == 'true' && format('{0}:{1}-core-amd64=oci-layout://{2}/ci-parent', env.GHCR_REPO, needs.get-version.outputs.image-tag-prefix, runner.temp) || '' }}
           build-args: |
             BASEIMAGE=${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-core-amd64
             VERSION=${{ needs.get-version.outputs.version }}
@@ -893,7 +1183,18 @@ jobs:
             type=registry,ref=${{ env.GHCR_REPO }}:cache-mega-amd64-main
             type=registry,ref=${{ env.GHCR_REPO }}:cache-core-amd64-${{ needs.get-version.outputs.image-tag-prefix }}
             type=registry,ref=${{ env.GHCR_REPO }}:cache-core-amd64-main
-          cache-to: type=registry,ref=${{ env.GHCR_REPO }}:cache-mega-amd64-${{ needs.get-version.outputs.image-tag-prefix }},mode=max
+          cache-to: ${{ needs.get-version.outputs.is-fork != 'true' && format('type=registry,ref={0}:cache-mega-amd64-{1},mode=max', env.GHCR_REPO, needs.get-version.outputs.image-tag-prefix) || '' }}
+
+      - name: Upload image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-image-mega-amd64
+          path: ${{ runner.temp }}/ci-image.tar
+          if-no-files-found: error
+          compression-level: 0  # layers are already gzip-compressed
+          retention-days: 1
+          overwrite: true
 
   # Build mega for ARM64
   build-mega-arm64:
@@ -909,11 +1210,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
+      - name: Free up disk space (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/free-disk-space
+
       - name: Setup Docker build environment
         uses: ./.github/actions/setup-docker-build
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           checkout: 'false'
+
+      # Fork PRs cannot pull the parent from GHCR (it was never pushed), so it
+      # arrives as an artifact and is passed in as a named build context.
+      - name: Load parent image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/load-ci-image
+        with:
+          name: ci-image-core-arm64
+          mode: context
+          context-dir: ${{ runner.temp }}/ci-parent
 
       - name: Build and push (arm64)
         id: build
@@ -924,8 +1239,10 @@ jobs:
           platforms: linux/arm64
           provenance: false
           sbom: false
-          outputs: type=image,push=true,oci-mediatypes=false
+          # Fork PRs cannot push (read-only token, #1153): write a tarball for the artifact handoff
+          outputs: ${{ needs.get-version.outputs.is-fork == 'true' && format('type=docker,dest={0}/ci-image.tar', runner.temp) || 'type=image,push=true,oci-mediatypes=false' }}
           tags: ${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-mega-arm64
+          build-contexts: ${{ needs.get-version.outputs.is-fork == 'true' && format('{0}:{1}-core-arm64=oci-layout://{2}/ci-parent', env.GHCR_REPO, needs.get-version.outputs.image-tag-prefix, runner.temp) || '' }}
           build-args: |
             BASEIMAGE=${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-core-arm64
             VERSION=${{ needs.get-version.outputs.version }}
@@ -934,7 +1251,18 @@ jobs:
             type=registry,ref=${{ env.GHCR_REPO }}:cache-mega-arm64-main
             type=registry,ref=${{ env.GHCR_REPO }}:cache-core-arm64-${{ needs.get-version.outputs.image-tag-prefix }}
             type=registry,ref=${{ env.GHCR_REPO }}:cache-core-arm64-main
-          cache-to: type=registry,ref=${{ env.GHCR_REPO }}:cache-mega-arm64-${{ needs.get-version.outputs.image-tag-prefix }},mode=max
+          cache-to: ${{ needs.get-version.outputs.is-fork != 'true' && format('type=registry,ref={0}:cache-mega-arm64-{1},mode=max', env.GHCR_REPO, needs.get-version.outputs.image-tag-prefix) || '' }}
+
+      - name: Upload image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-image-mega-arm64
+          path: ${{ runner.temp }}/ci-image.tar
+          if-no-files-found: error
+          compression-level: 0  # layers are already gzip-compressed
+          retention-days: 1
+          overwrite: true
 
   # Create multi-arch manifest for mega
   create-manifest-mega:
@@ -949,12 +1277,14 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Setup Docker build environment
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: ./.github/actions/setup-docker-build
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           checkout: 'false'
 
       - name: Create multi-arch manifest
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: ./.github/actions/create-manifest
         with:
           ghcr-repo: ${{ env.GHCR_REPO }}
@@ -1013,6 +1343,7 @@ jobs:
         uses: ./.github/actions/free-disk-space
 
       - name: Log in to GHCR
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -1020,8 +1351,18 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Pre-pull image for scan
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: ./.github/actions/pull-with-retry
         with:
+          image: '${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-${{ matrix.flavor }}-amd64'
+
+      # Trivy reads the image from the local Docker daemon before trying a registry,
+      # so the scan steps below need no fork-specific changes.
+      - name: Load image artifact for scan (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/load-ci-image
+        with:
+          name: ci-image-${{ matrix.flavor }}-amd64
           image: '${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-${{ matrix.flavor }}-amd64'
 
       - name: Run Trivy vulnerability scanner
@@ -1071,8 +1412,9 @@ jobs:
             echo "::notice::Trivy found $COUNT findings for ${{ matrix.flavor }} (after policy filtering)"
           fi
 
+      # A fork PR's token cannot write security-events. The JSON scan above still gates.
       - name: Upload Trivy scan results to GitHub Security tab
-        if: always()
+        if: always() && needs.get-version.outputs.is-fork != 'true'
         uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: 'trivy-results.sarif'
@@ -1106,6 +1448,7 @@ jobs:
         uses: ./.github/actions/free-disk-space
 
       - name: Log in to GHCR
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -1113,8 +1456,16 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Pre-pull mega image for secret scan
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: ./.github/actions/pull-with-retry
         with:
+          image: '${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-mega-${{ matrix.arch }}'
+
+      - name: Load mega image artifact for secret scan (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/load-ci-image
+        with:
+          name: ci-image-mega-${{ matrix.arch }}
           image: '${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-mega-${{ matrix.arch }}'
 
       - name: Run Trivy secret scanner
@@ -1137,7 +1488,7 @@ jobs:
           fi
 
       - name: Upload Trivy secret scan results to GitHub Security tab
-        if: always()
+        if: always() && needs.get-version.outputs.is-fork != 'true'
         uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: 'trivy-secrets.sarif'
@@ -1169,9 +1520,18 @@ jobs:
         uses: ./.github/actions/free-disk-space
 
       - name: Pull test image (with retries)
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: ./.github/actions/pull-with-retry
         with:
           image: ${{ env.GHCR_REPO }}:${{ needs.create-manifest-core.outputs.core-tag }}
+
+      - name: Load test image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/load-ci-image
+        with:
+          name: ci-image-core-amd64
+          image: ${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-core-amd64
+          tag-as: ${{ env.GHCR_REPO }}:${{ needs.create-manifest-core.outputs.core-tag }}
 
       - name: Run core tests
         run: |
@@ -1213,9 +1573,18 @@ jobs:
         uses: ./.github/actions/free-disk-space
 
       - name: Pull test image (with retries)
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: ./.github/actions/pull-with-retry
         with:
           image: ${{ env.GHCR_REPO }}:${{ needs.create-manifest-core.outputs.core-tag }}
+
+      - name: Load test image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/load-ci-image
+        with:
+          name: ci-image-core-arm64
+          image: ${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-core-arm64
+          tag-as: ${{ env.GHCR_REPO }}:${{ needs.create-manifest-core.outputs.core-tag }}
 
       - name: Run core tests (ARM64)
         run: |
@@ -1249,9 +1618,18 @@ jobs:
       - name: Free up disk space
         uses: ./.github/actions/free-disk-space
       - name: Pull test image (with retries)
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: ./.github/actions/pull-with-retry
         with:
           image: ${{ env.GHCR_REPO }}:${{ needs.create-manifest-assemble.outputs.assemble-tag }}
+
+      - name: Load test image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/load-ci-image
+        with:
+          name: ci-image-assemble-amd64
+          image: ${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-assemble-amd64
+          tag-as: ${{ env.GHCR_REPO }}:${{ needs.create-manifest-assemble.outputs.assemble-tag }}
 
       - name: Run assemble tests
         run: |
@@ -1293,9 +1671,18 @@ jobs:
       - name: Free up disk space
         uses: ./.github/actions/free-disk-space
       - name: Pull test image (with retries)
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: ./.github/actions/pull-with-retry
         with:
           image: ${{ env.GHCR_REPO }}:${{ needs.create-manifest-assemble.outputs.assemble-tag }}
+
+      - name: Load test image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/load-ci-image
+        with:
+          name: ci-image-assemble-arm64
+          image: ${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-assemble-arm64
+          tag-as: ${{ env.GHCR_REPO }}:${{ needs.create-manifest-assemble.outputs.assemble-tag }}
 
       - name: Run assemble tests (ARM64)
         run: |
@@ -1329,9 +1716,18 @@ jobs:
       - name: Free up disk space
         uses: ./.github/actions/free-disk-space
       - name: Pull test image (with retries)
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: ./.github/actions/pull-with-retry
         with:
           image: ${{ env.GHCR_REPO }}:${{ needs.create-manifest-classify.outputs.classify-tag }}
+
+      - name: Load test image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/load-ci-image
+        with:
+          name: ci-image-classify-amd64
+          image: ${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-classify-amd64
+          tag-as: ${{ env.GHCR_REPO }}:${{ needs.create-manifest-classify.outputs.classify-tag }}
 
       - name: Run classify tests
         run: |
@@ -1373,9 +1769,18 @@ jobs:
       - name: Free up disk space
         uses: ./.github/actions/free-disk-space
       - name: Pull test image (with retries)
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: ./.github/actions/pull-with-retry
         with:
           image: ${{ env.GHCR_REPO }}:${{ needs.create-manifest-classify.outputs.classify-tag }}
+
+      - name: Load test image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/load-ci-image
+        with:
+          name: ci-image-classify-arm64
+          image: ${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-classify-arm64
+          tag-as: ${{ env.GHCR_REPO }}:${{ needs.create-manifest-classify.outputs.classify-tag }}
 
       - name: Run classify tests (ARM64)
         run: |
@@ -1409,9 +1814,18 @@ jobs:
       - name: Free up disk space
         uses: ./.github/actions/free-disk-space
       - name: Pull test image (with retries)
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: ./.github/actions/pull-with-retry
         with:
           image: ${{ env.GHCR_REPO }}:${{ needs.create-manifest-phylo.outputs.phylo-tag }}
+
+      - name: Load test image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/load-ci-image
+        with:
+          name: ci-image-phylo-amd64
+          image: ${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-phylo-amd64
+          tag-as: ${{ env.GHCR_REPO }}:${{ needs.create-manifest-phylo.outputs.phylo-tag }}
 
       - name: Run phylo tests
         run: |
@@ -1453,9 +1867,18 @@ jobs:
       - name: Free up disk space
         uses: ./.github/actions/free-disk-space
       - name: Pull test image (with retries)
+        if: needs.get-version.outputs.is-fork != 'true'
         uses: ./.github/actions/pull-with-retry
         with:
           image: ${{ env.GHCR_REPO }}:${{ needs.create-manifest-phylo.outputs.phylo-tag }}
+
+      - name: Load test image artifact (fork PR)
+        if: needs.get-version.outputs.is-fork == 'true'
+        uses: ./.github/actions/load-ci-image
+        with:
+          name: ci-image-phylo-arm64
+          image: ${{ env.GHCR_REPO }}:${{ needs.get-version.outputs.image-tag-prefix }}-phylo-arm64
+          tag-as: ${{ env.GHCR_REPO }}:${{ needs.create-manifest-phylo.outputs.phylo-tag }}
 
       - name: Run phylo tests (ARM64)
         run: |
@@ -1476,6 +1899,15 @@ jobs:
   all-tests-pass:
     if: always()
     needs:
+      # Every image, not just the tested ones: a build that fails skips its manifest
+      # and the scans, and GitHub counts a skipped required check as passing. This
+      # job is the one place a broken build is guaranteed to turn the PR red.
+      - create-manifest-baseimage
+      - create-manifest-core
+      - create-manifest-assemble
+      - create-manifest-classify
+      - create-manifest-phylo
+      - create-manifest-mega
       - test-core
       - test-core-arm64
       - test-assemble
@@ -1488,20 +1920,31 @@ jobs:
     permissions: {}
     steps:
       - name: Check test results
+        env:
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          # Get all job results
-          results="${{ join(needs.*.result, ' ') }}"
-          echo "Job results: $results"
-
-          # Fail if any job failed or was cancelled
-          for result in $results; do
-            if [[ "$result" == "failure" || "$result" == "cancelled" ]]; then
-              echo "One or more test jobs failed or were cancelled"
-              exit 1
-            fi
-          done
-
-          echo "All test jobs passed or were skipped"
+          # A test job may be skipped legitimately: its own `if:` path filter decided
+          # it was not needed. It may not be skipped because the image it tests was
+          # never built. Before #1153 this job only looked for failure/cancelled, so a
+          # run whose builds all failed (every test skipped) reported success.
+          #
+          # Rule: every test is success or skipped, AND every create-manifest job
+          # succeeded. A broken build chain fails or skips its manifest, and that
+          # fails this check.
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          bad=$(echo "$NEEDS" | jq -r '
+            to_entries[]
+            | select(
+                (.key | startswith("create-manifest-")) and .value.result != "success"
+                or
+                (.key | startswith("test-")) and (.value.result | IN("success", "skipped") | not)
+              )
+            | "\(.key)=\(.value.result)"')
+          if [ -n "$bad" ]; then
+            echo "::error::Not all required jobs passed: $(echo $bad)"
+            exit 1
+          fi
+          echo "All image builds succeeded; every test job passed or was skipped by its path filter"
 
   # ============================================================================
   # DEPLOY JOBS - Copy images from GHCR to Quay after tests pass
