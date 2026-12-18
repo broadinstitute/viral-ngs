@@ -38,6 +38,7 @@ from .classify import kma
 from .classify import kraken2
 from .classify import krona
 from .classify import centrifuger
+from .classify import sylph
 from .classify import kallisto
 from .classify import checkv
 from .classify import genomad
@@ -644,6 +645,373 @@ def main_centrifuger_kreport(db, classification, output, no_lca=False,
 
 
 __commands__.append(('centrifuger_kreport', parser_centrifuger_kreport))
+
+
+def _sylph_sketch_args(parser, default_c):
+    parser.add_argument('--c', dest='c', type=int, default=default_c,
+                        help='Subsampling rate (default %(default)s; sylph\'s own default is 200, '
+                             'but its viral cookbook recommends 100 for viral genomes and reads). '
+                             'The database -c must be <= the read -c. Ignored for inputs that are '
+                             'already-sketched .sylsp files, which keep the rate they were '
+                             'sketched at.')
+    parser.add_argument('--k', dest='k', type=int, default=sylph.DEFAULT_K, choices=(21, 31),
+                        help='k-mer size (default %(default)s).')
+    return parser
+
+
+def _sylph_read_sketch_args(parser):
+    parser.add_argument('--fpr', type=float,
+                        help='False positive rate for read deduplication hashing '
+                             '(sylph default: 0.0001). Applies to BAM inputs, which are '
+                             'sketched by this command.')
+    parser.add_argument('--no_dedup', action='store_true',
+                        help='Disable sylph read deduplication (not recommended for '
+                             'Illumina). Applies to BAM inputs, which are sketched by '
+                             'this command.')
+    return parser
+
+
+def _sylph_contain_args(parser):
+    parser.add_argument('--min_ani', type=float,
+                        help='Minimum adjusted ANI to report, 0-100 (sylph default: 95 for '
+                             'profile, 90 for query; both are prokaryotic species conventions '
+                             'that likely do not suit viral taxonomy).')
+    parser.add_argument('--min_number_kmers', type=float,
+                        help='Discard genomes with fewer than this many sampled k-mers '
+                             '(sylph default: 10).')
+    parser.add_argument('--min_contain', type=int,
+                        help='Minimum number of contained k-mers required for a hit '
+                             '(sylph default: 7, which is also its floor).')
+    parser.add_argument('--min_count_correct', type=float,
+                        help='Minimum k-mer multiplicity for coverage correction '
+                             '(sylph default: 3).')
+    parser.add_argument('--estimate_unknown', action='store_true',
+                        help='Estimate true coverage and scale sequence abundance by the '
+                             'estimated unknown sequence percentage (renames Eff_cov to True_cov).')
+    parser.add_argument('--read_seq_id', type=float,
+                        help='Sequence identity (percent) of reads, used with --estimate_unknown '
+                             '(e.g. 99.5 for Illumina).')
+    parser.add_argument('--estimate_read_counts', action='store_true',
+                        help='Report rough estimated read counts in Sequence_abundance instead of '
+                             'relative abundance. Implies --estimate_unknown.')
+    parser.add_argument('--skip_param_check', action='store_true',
+                        help='Skip the database/read -c and -k compatibility check, which '
+                             'runs `sylph inspect` on the database and so loads it an '
+                             'extra time. Worth skipping only for a very large database, '
+                             'and at the cost of an incompatible pair producing an empty '
+                             'table instead of an error.')
+    parser.add_argument('--screen_ani', type=float,
+                        help='Two-stage (.syl2db) databases only: minimum adjusted ANI to pass '
+                             'the first-stage screen (sylph default: 85). sylph_build writes a '
+                             'plain .syldb; use sylph_convert_db to make a two-stage '
+                             'database. This option does nothing for a plain .syldb.')
+    return parser
+
+
+def parser_sylph(parser=argparse.ArgumentParser()):
+    parser.add_argument('db', nargs='+', help='sylph database file(s) (.syldb or .syl2db).')
+    parser.add_argument('--inBams', nargs='+', required=True,
+                        help='Input unaligned reads, BAM format, or pre-made .sylsp sketches '
+                             'from `metagenomics.py sylph_sketch`.')
+    parser.add_argument('--outReports', nargs='+', required=True,
+                        help='Output profile TSV per input, space separated.')
+    parser.add_argument('--sampleNames', nargs='+',
+                        help='Sample names written in the Sample_file column, one per input '
+                             '(default: input basename without its extension). A pre-made '
+                             '.sylsp input keeps the name it was sketched with, since that '
+                             'is what sylph writes; a conflicting name here is an error.')
+    _sylph_sketch_args(parser, sylph.DEFAULT_C)
+    _sylph_read_sketch_args(parser)
+    _sylph_contain_args(parser)
+    cmd.common_args(parser, (('threads', None), ('loglevel', None), ('version', None), ('tmp_dir', None)))
+    cmd.attach_main(parser, main_sylph, split_args=True)
+    return parser
+
+
+def main_sylph(db, inBams, outReports, sampleNames=None, c=None, k=None,
+               min_ani=None, min_number_kmers=None, min_contain=None,
+               min_count_correct=None, estimate_unknown=False, read_seq_id=None,
+               estimate_read_counts=False, screen_ani=None, skip_param_check=False,
+               fpr=None, no_dedup=False, threads=None):
+    '''
+        Profile reads against a sylph database with `sylph profile`, writing one
+        profile TSV per input sample. All samples are profiled in a single sylph
+        call, which amortizes database loading, and the table is then split.
+    '''
+    sylph_tool = sylph.Sylph()
+    sylph_tool.profile_bams(
+        db, inBams, outReports, sample_names=sampleNames,
+        read_c=c, k=k, subcommand='profile', fpr=fpr, no_dedup=no_dedup,
+        min_ani=min_ani, min_number_kmers=min_number_kmers,
+        min_contain=min_contain, min_count_correct=min_count_correct,
+        estimate_unknown=estimate_unknown, read_seq_id=read_seq_id,
+        estimate_read_counts=estimate_read_counts, screen_ani=screen_ani,
+        validate_params=not skip_param_check, num_threads=threads,
+    )
+
+
+__commands__.append(('sylph', parser_sylph))
+
+
+def parser_sylph_query(parser=argparse.ArgumentParser()):
+    parser.add_argument('db', nargs='+', help='sylph database file(s) (.syldb or .syl2db).')
+    parser.add_argument('--inBams', nargs='+', required=True,
+                        help='Input unaligned reads, BAM format, or pre-made .sylsp sketches.')
+    parser.add_argument('--outReports', nargs='+', required=True,
+                        help='Output query TSV per input, space separated.')
+    parser.add_argument('--sampleNames', nargs='+',
+                        help='Sample names written in the Sample_file column, one per input '
+                             '(default: input basename without its extension). A pre-made '
+                             '.sylsp input keeps the name it was sketched with, since that '
+                             'is what sylph writes; a conflicting name here is an error.')
+    _sylph_sketch_args(parser, sylph.DEFAULT_C)
+    _sylph_read_sketch_args(parser)
+    _sylph_contain_args(parser)
+    cmd.common_args(parser, (('threads', None), ('loglevel', None), ('version', None), ('tmp_dir', None)))
+    cmd.attach_main(parser, main_sylph_query, split_args=True)
+    return parser
+
+
+def main_sylph_query(db, inBams, outReports, sampleNames=None, c=None, k=None,
+                     min_ani=None, min_number_kmers=None, min_contain=None,
+                     min_count_correct=None, estimate_unknown=False,
+                     read_seq_id=None, estimate_read_counts=False,
+                     screen_ani=None, skip_param_check=False, fpr=None,
+                     no_dedup=False, threads=None):
+    '''
+        Query reads against a sylph database with `sylph query`: containment ANI
+        for every hit, without profile's k-mer reassignment or abundances.
+    '''
+    sylph_tool = sylph.Sylph()
+    sylph_tool.profile_bams(
+        db, inBams, outReports, sample_names=sampleNames,
+        read_c=c, k=k, subcommand='query', fpr=fpr, no_dedup=no_dedup,
+        min_ani=min_ani, min_number_kmers=min_number_kmers,
+        min_contain=min_contain, min_count_correct=min_count_correct,
+        estimate_unknown=estimate_unknown, read_seq_id=read_seq_id,
+        estimate_read_counts=estimate_read_counts, screen_ani=screen_ani,
+        validate_params=not skip_param_check, num_threads=threads,
+    )
+
+
+__commands__.append(('sylph_query', parser_sylph_query))
+
+
+def parser_sylph_build(parser=argparse.ArgumentParser()):
+    parser.add_argument('out_db', help='Output database path; .syldb is appended if absent.')
+    parser.add_argument('ref_fastas', nargs='*', help='Reference FASTA file(s) to sketch.')
+    parser.add_argument('--ref_list',
+                        help='File listing reference FASTA paths, one per line, instead of '
+                             'passing them as arguments. Use this for reference sets too '
+                             'large for one command line. Mutually exclusive with ref_fastas.')
+    parser.add_argument('--no_individual_records', action='store_true',
+                        help='Treat each input FASTA as one genome instead of each record as one '
+                             'genome. By default records are sketched individually (sylph -i), '
+                             'which is how a multi-record viral reference FASTA must be built.')
+    parser.add_argument('--min_spacing', type=int,
+                        help='Minimum spacing between selected k-mers on the genomes '
+                             '(sylph default: 30).')
+    _sylph_sketch_args(parser, sylph.DEFAULT_C)
+    cmd.common_args(parser, (('threads', None), ('loglevel', None), ('version', None), ('tmp_dir', None)))
+    cmd.attach_main(parser, main_sylph_build, split_args=True)
+    return parser
+
+
+def main_sylph_build(out_db, ref_fastas=None, ref_list=None,
+                     no_individual_records=False, min_spacing=None, c=None,
+                     k=None, threads=None):
+    '''
+        Sketch reference FASTAs into a sylph database (.syldb).
+    '''
+    if bool(ref_fastas) == bool(ref_list):
+        raise ValueError(
+            'Give either reference FASTA paths or --ref_list, and not both')
+    sylph_tool = sylph.Sylph()
+    sylph_tool.sketch_genomes(
+        ref_fastas=ref_fastas or None, ref_list=ref_list, out_db=out_db,
+        c=c, k=k, individual_records=not no_individual_records,
+        min_spacing=min_spacing, num_threads=threads,
+    )
+
+
+__commands__.append(('sylph_build', parser_sylph_build))
+
+
+def parser_sylph_convert_db(parser=argparse.ArgumentParser()):
+    parser.add_argument('in_db', help='Input sylph database (.syldb).')
+    parser.add_argument('out_db', help='Output database path; .syl2db is appended if absent.')
+    cmd.common_args(parser, (('threads', None), ('loglevel', None), ('version', None), ('tmp_dir', None)))
+    cmd.attach_main(parser, main_sylph_convert_db, split_args=True)
+    return parser
+
+
+def main_sylph_convert_db(in_db, out_db, threads=None):
+    '''
+        Convert a .syldb into a two-stage .syl2db, whose sparse first-stage
+        screen is what --screen_ani tunes. sylph's viral cookbook recommends
+        keeping small viral genomes in a plain .syldb instead.
+    '''
+    sylph_tool = sylph.Sylph()
+    sylph_tool.convert_db_two_screen(in_db, out_db, num_threads=threads)
+
+
+__commands__.append(('sylph_convert_db', parser_sylph_convert_db))
+
+
+def parser_sylph_sketch(parser=argparse.ArgumentParser()):
+    parser.add_argument('out_dir', help='Output directory for .sylsp sample sketches.')
+    parser.add_argument('inBams', nargs='+', help='Input unaligned reads, BAM format.')
+    parser.add_argument('--sampleNames', nargs='+',
+                        help='Sample names for the sketches, one per input BAM '
+                             '(default: BAM basename without .bam).')
+    _sylph_read_sketch_args(parser)
+    parser.add_argument('--outSketchPaths',
+                        help='Write a sample<TAB>sketch_path manifest here. sylph names a '
+                             'sketch <sample>.paired.sylsp or <sample>.sylsp depending on '
+                             'whether the BAM was paired, and writes nothing for a BAM with '
+                             'no reads, so a workflow cannot predict the names; the manifest '
+                             'gives them, with an empty path for an empty BAM.')
+    _sylph_sketch_args(parser, sylph.DEFAULT_C)
+    cmd.common_args(parser, (('threads', None), ('loglevel', None), ('version', None), ('tmp_dir', None)))
+    cmd.attach_main(parser, main_sylph_sketch, split_args=True)
+    return parser
+
+
+def main_sylph_sketch(out_dir, inBams, sampleNames=None, fpr=None,
+                      no_dedup=False, outSketchPaths=None, c=None, k=None,
+                      threads=None):
+    '''
+        Sketch reads from unaligned BAMs into sylph .sylsp sample sketches, so
+        that sketching and profiling can be split across workflow tasks.
+    '''
+    sylph_tool = sylph.Sylph()
+    sample_names = sampleNames or sylph.default_sample_names(inBams)
+    sketches = sylph_tool.sketch_reads(
+        inBams, out_dir, sample_names=sample_names, c=c, k=k, fpr=fpr,
+        no_dedup=no_dedup, num_threads=threads,
+    )
+    for in_bam, sketch in zip(inBams, sketches):
+        if sketch is None:
+            log.warning('No sketch written for %s: the BAM held no reads', in_bam)
+    if outSketchPaths:
+        manifest_dir = os.path.dirname(outSketchPaths)
+        if manifest_dir:
+            file.mkdir_p(manifest_dir)
+        with open(outSketchPaths, 'wt') as outf:
+            for sample_name, sketch in zip(sample_names, sketches):
+                outf.write('%s\t%s\n' % (sample_name, sketch or ''))
+
+
+__commands__.append(('sylph_sketch', parser_sylph_sketch))
+
+
+def parser_sylph_tax(parser=argparse.ArgumentParser()):
+    parser.add_argument('out_prefix',
+                        help='Output prefix; sylph-tax writes <prefix><Sample_file>.sylphmpa.')
+    parser.add_argument('profiles', nargs='+', help='sylph profile TSV(s).')
+    parser.add_argument('--taxonomy_metadata', nargs='+', required=True,
+                        help='sylph-tax taxonomy identifiers (e.g. IMGVR_4.1, GTDB_r232) or paths '
+                             'to custom metadata TSVs. Must match the database that was profiled.')
+    parser.add_argument('--taxonomy_dir',
+                        help='Directory holding the metadata that `sylph-tax download` '
+                             'fetched. Required when --taxonomy_metadata names a pre-built '
+                             'taxonomy, unless --taxonomy_config is given. Nothing is '
+                             'downloaded at runtime.')
+    parser.add_argument('--taxonomy_config',
+                        help='An existing sylph-tax config.json to use instead of '
+                             '--taxonomy_dir, passed through unchanged.')
+    parser.add_argument('--annotate_virus_hosts', action='store_true',
+                        help='Add viral host columns (pre-built viral taxonomies only).')
+    parser.add_argument('--pavian', action='store_true',
+                        help='Write a pavian-compatible file, dropping some statistics.')
+    cmd.common_args(parser, (('loglevel', None), ('version', None), ('tmp_dir', None)))
+    cmd.attach_main(parser, main_sylph_tax, split_args=True)
+    return parser
+
+
+def main_sylph_tax(out_prefix, profiles, taxonomy_metadata, taxonomy_dir=None,
+                   taxonomy_config=None, annotate_virus_hosts=False, pavian=False):
+    '''
+        Annotate sylph profile TSVs with taxonomy using `sylph-tax taxprof`.
+    '''
+    sylph_tool = sylph.Sylph()
+    sylph_tool.taxprof(
+        profiles, out_prefix, taxonomy_metadata, taxonomy_dir=taxonomy_dir,
+        taxonomy_config=taxonomy_config,
+        annotate_virus_hosts=annotate_virus_hosts, pavian=pavian,
+    )
+
+
+__commands__.append(('sylph_tax', parser_sylph_tax))
+
+
+def parser_sylph_kreport(parser=argparse.ArgumentParser()):
+    parser.add_argument('profile', help='sylph profile TSV.')
+    parser.add_argument('tax_dir', help='NCBI taxonomy directory (nodes.dmp, names.dmp).')
+    parser.add_argument('seqid_taxid_map',
+                        help='Two-column seqid<TAB>taxid map for the profiled references, the same '
+                             'format as a kraken2/centrifuger conversion table. The seqid is the '
+                             "first token of sylph's Contig_name.")
+    parser.add_argument('output', help='Output kraken2-style hierarchical report.')
+    cmd.common_args(parser, (('loglevel', None), ('version', None), ('tmp_dir', None)))
+    cmd.attach_main(parser, main_sylph_kreport, split_args=True)
+    return parser
+
+
+def main_sylph_kreport(profile, tax_dir, seqid_taxid_map, output):
+    '''
+        Convert a sylph profile to a kraken2-style hierarchical report, for
+        `metagenomics.py krona --inputType kraken2` and taxlevel_summary.
+        Not input for report_merge, which takes kraken's per-read rows. sylph reports abundance, not read counts, so the
+        counts are synthesized from Sequence_abundance; run the profile with
+        --estimate_read_counts for them to approximate reads. See
+        classify/DESIGN.md.
+    '''
+    sylph.Sylph.to_kreport(profile, tax_dir, seqid_taxid_map, output)
+
+
+__commands__.append(('sylph_kreport', parser_sylph_kreport))
+
+
+def parser_sylph_top_hits(parser=argparse.ArgumentParser()):
+    parser.add_argument('output', help='Output ranked top-hits TSV.')
+    parser.add_argument('profiles', nargs='+', help='sylph profile or query TSV(s).')
+    parser.add_argument('--min_ani', type=float, help='Minimum Adjusted_ANI to keep.')
+    parser.add_argument('--min_containment', type=float,
+                        help='Minimum fraction of the reference\'s sketched k-mers contained '
+                             '(Containment_ind as a fraction), 0-1.')
+    parser.add_argument('--min_eff_cov', type=float,
+                        help='Minimum effective coverage (Eff_cov, or True_cov with '
+                             '--estimate_unknown).')
+    parser.add_argument('--top_n', type=int, help='Keep only the top N hits per sample.')
+    parser.add_argument('--seqid_taxid_map',
+                        help='Optional seqid<TAB>taxid map, to add a taxid column.')
+    parser.add_argument('--tax_dir',
+                        help='Optional NCBI taxonomy directory, to add a tax_name column '
+                             '(requires --seqid_taxid_map).')
+    cmd.common_args(parser, (('loglevel', None), ('version', None), ('tmp_dir', None)))
+    cmd.attach_main(parser, main_sylph_top_hits, split_args=True)
+    return parser
+
+
+def main_sylph_top_hits(output, profiles, min_ani=None, min_containment=None,
+                        min_eff_cov=None, top_n=None, seqid_taxid_map=None,
+                        tax_dir=None):
+    '''
+        Rank sylph hits into a candidate-reference summary table, sorted by
+        adjusted ANI then effective coverage within each sample. Ranking and
+        cutoffs are provisional; see GitHub issue #1166.
+    '''
+    if tax_dir and not seqid_taxid_map:
+        raise ValueError('--tax_dir requires --seqid_taxid_map to map hits to taxids')
+    sylph.Sylph.top_hits(
+        profiles, output, min_ani=min_ani, min_containment=min_containment,
+        min_eff_cov=min_eff_cov, top_n=top_n, seqid_taxid_map=seqid_taxid_map,
+        tax_dir=tax_dir,
+    )
+
+
+__commands__.append(('sylph_top_hits', parser_sylph_top_hits))
 
 
 def parser_virnucpro_contigs(parser=argparse.ArgumentParser()):

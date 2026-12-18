@@ -141,6 +141,133 @@ results alone as in mixed input; the no-gene contig, run alone, must match
 CheckV's output for it in mixed input. They do not require the segment to
 receive a Complete quality call.
 
+Read-level containment profiling with sylph
+-------------------------------------------
+
+The classify and mega images include `sylph
+<https://github.com/bluenote-1577/sylph>`_, which estimates the containment of
+a reference genome's k-mer sketch in a sample's reads and corrects ANI for low
+coverage. It screens reads like kraken2 or centrifuger, and doubles as a
+read-level analogue of the skani reference-selection path, which needs an
+assembly.
+
+Build a database from reference FASTAs, then profile one or more BAMs::
+
+    metagenomics sylph_build viral_refs viral_refs.fasta --c 100 --threads 8
+    metagenomics sylph viral_refs.syldb \
+        --inBams sample1.bam sample2.bam \
+        --outReports sample1.sylph.tsv sample2.sylph.tsv \
+        --sampleNames sample1 sample2 \
+        --c 100 --min_ani 90 --threads 8
+
+Each record of a multi-record reference FASTA is sketched as its own genome by
+default (sylph's ``-i``); pass ``--no_individual_records`` to treat one file as
+one genome. For a reference set too large to pass on one command line, list the
+paths in a file and use ``--ref_list`` instead of positional arguments.
+
+**The database subsampling rate must be no larger than the read rate**, and
+``-k`` must match on both sides; the wrapper checks both and fails with a clear
+message, because sylph itself only logs an error and writes an empty table.
+
+Sample names must be unique. They name both the sketch files and the rows of
+the combined profile, so two inputs whose basenames collide (``runA/s1.bam``
+and ``runB/s1.bam``) are rejected rather than one silently overwriting the
+other; pass distinct ``--sampleNames`` in that case.
+
+Sketching can be split from profiling across workflow tasks. sylph names a
+sketch ``<sample>.paired.sylsp`` or ``<sample>.sylsp`` depending on whether the
+BAM was paired, so ask for a manifest rather than predicting the name::
+
+    metagenomics sylph_sketch sketches/ sample1.bam --sampleNames sample1 \
+        --c 100 --outSketchPaths sketches.tsv
+    metagenomics sylph viral_refs.syldb \
+        --inBams $(cut -f2 sketches.tsv) \
+        --outReports sample1.sylph.tsv
+
+The manifest has one ``sample<TAB>sketch_path`` line per input, with an empty
+path where a BAM held no reads and sylph therefore wrote no sketch.
+
+A sketch keeps the sample name it was made with: that name is what sylph
+writes in ``Sample_file``, so ``--sampleNames`` cannot rename a ``.sylsp``
+input, and a conflicting name is rejected rather than silently ignored.
+
+The ``-c``/``-k`` compatibility check runs ``sylph inspect`` on the database,
+which loads it an extra time. On a very large database pass
+``--skip_param_check`` to skip it, accepting that an incompatible pair then
+produces an empty table instead of an error.
+
+``metagenomics sylph_query`` runs ``sylph query`` instead: containment ANI for
+every hit, without profile's k-mer reassignment or abundance estimates. It
+accepts ``--estimate_unknown`` and ``--estimate_read_counts``, but ``query``
+emits no abundance columns, so those only affect its coverage estimate.
+
+``metagenomics sylph_convert_db`` converts a ``.syldb`` into a two-stage
+``.syl2db``, whose sparse first-stage screen is what ``--screen_ani`` tunes.
+sylph's cookbook recommends keeping small viral genomes in a plain ``.syldb``
+instead.
+
+Downstream reporting and summaries
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``sylph_kreport`` converts a profile into a kraken2-style hierarchical report,
+so sylph results flow through the shared reporting path::
+
+    metagenomics sylph viral_refs.syldb --inBams sample1.bam \
+        --outReports sample1.sylph.tsv --estimate_read_counts --read_seq_id 99.5
+    metagenomics sylph_kreport sample1.sylph.tsv taxonomy/ seqid2taxid.map \
+        sample1.kreport.txt
+    metagenomics krona sample1.kreport.txt krona_db sample1.html --inputType kraken2
+
+The report is also accepted by ``taxlevel_summary``, but **not** by
+``report_merge``, which expects kraken's per-read rows rather than a report.
+The seqid-to-taxid map is a two-column ``seqid<TAB>taxid`` file, the same
+format as a kraken2 ``krakenuniq.map``, keyed on the first token of sylph's
+``Contig_name``. sylph reports abundance and coverage rather than read counts,
+so the report's counts are **synthesized** from ``Sequence_abundance``; they
+approximate reads only when the profile was run with
+``--estimate_read_counts``. See ``src/viral_ngs/classify/DESIGN.md`` for that
+approximation and its caveats.
+
+``sylph_top_hits`` ranks hits into a candidate-reference table with ANI,
+containment, effective coverage and abundance, optionally annotated with
+taxids and names::
+
+    metagenomics sylph_top_hits top_hits.tsv sample1.sylph.tsv \
+        --min_ani 90 --top_n 5 \
+        --seqid_taxid_map seqid2taxid.map --tax_dir taxonomy/
+
+``sylph_tax`` wraps ``sylph-tax taxprof`` for sylph's own pre-built taxonomies
+(GTDB, IMG/VR 4.1), writing MetaPhlAn-style ``.sylphmpa`` files::
+
+    sylph-tax download --download-to /databases/sylph-tax/
+    metagenomics sylph_tax annotated_ sample1.sylph.tsv \
+        --taxonomy_metadata IMGVR_4.1 --taxonomy_dir /databases/sylph-tax/
+
+The metadata directory is an external input and is never downloaded at
+runtime. sylph-tax finds it through a config file, which this command writes
+for the run; pass ``--taxonomy_config`` instead to reuse the config that
+``sylph-tax download`` already wrote. Paths to custom metadata TSVs can be
+given to ``--taxonomy_metadata`` directly and need neither option.
+
+Interpretation caveats
+~~~~~~~~~~~~~~~~~~~~~~~
+
+* **Amplicon data breaks the coverage model.** sylph assumes random shotgun
+  sampling, so ``Eff_cov`` and the abundances are not trustworthy for
+  tiled-amplicon protocols. Containment and ``Naive_ANI`` remain meaningful.
+* **k=31 limits divergence tolerance.** Containment degrades quickly below
+  roughly 90-95% ANI, so a divergent RNA virus may hit weakly or not at all.
+  sylph does not replace the skani-on-contigs path.
+* **Small genomes have few sketched k-mers.** A 10 kb virus at ``-c 100``
+  yields on the order of 100 sketched k-mers, close to sylph's minimum. This is
+  why the viral-ngs default is ``-c 100`` rather than sylph's own 200.
+* Database curation, viral sensitivity floors and cutoff tuning are tracked in
+  GitHub issue #1166; the defaults here are placeholders from sylph's viral
+  cookbook guidance.
+
+An empty input BAM, and a sample with no hits, both produce a header-only
+profile TSV rather than a zero-byte file.
+
 Command reference
 -----------------
 

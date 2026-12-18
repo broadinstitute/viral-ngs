@@ -44,7 +44,7 @@ RUN pip install --no-cache-dir . && \
 # Verify installation
 RUN python -c "from viral_ngs import read_utils, illumina; print('Core modules OK')" && \
     python -c "from viral_ngs import metagenomics, taxon_filter, kmer_utils; print('Classify command modules OK')" && \
-    python -c "from viral_ngs.classify import blast, bmtagger, checkv, genomad, kallisto, kraken2, krona, kma, kmc, last, virnucpro; print('Classify tools OK')" && \
+    python -c "from viral_ngs.classify import blast, bmtagger, checkv, genomad, kallisto, kraken2, krona, kma, kmc, last, sylph, virnucpro; print('Classify tools OK')" && \
     checkv --version && \
     sylph --version && \
     sylph-tax --help > /dev/null

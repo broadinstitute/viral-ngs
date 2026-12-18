@@ -405,3 +405,211 @@ not need special-case “no output produced” handling for empty samples.
 | Write `read_hits.tsv` alongside `summary.tsv` from extract. | `summary.tsv` is the human-readable surface; `read_hits.tsv` is a minimal read-to-hit table retained as a secondary output for consumers that only need the mapping. |
 | Default missing taxonomy to `Unclassified RdRP`. | The current reference domain is palmDB/RdRP. A fixed sentinel keeps `summary.tsv` and top-taxa output well-formed when a hit is absent from the taxonomy map. |
 | Report `highest` taxonomy for extract and `deepest` for top-taxa. | Read-level summaries favor a stable broad label, while focal top-taxa reporting wants the most specific name available. |
+
+## Sylph
+
+[sylph](https://github.com/bluenote-1577/sylph) estimates how much of a
+reference genome's k-mer sketch is contained in a sample's **reads**, and
+reports an ANI corrected for low coverage. The wrapper is
+`classify/sylph.py`, with CLI entry points `sylph`, `sylph_query`,
+`sylph_build`, `sylph_convert_db`, `sylph_sketch`, `sylph_tax`,
+`sylph_kreport` and `sylph_top_hits` in `metagenomics.py`.
+
+### Containment versus alignment, and why skani stays
+
+sylph and `assemble/skani.py` come from the same authors and answer related
+questions at different stages:
+
+- **skani** chains short (k≈15) seeds between **assemblies** to report ANI and
+  aligned fraction. It needs contigs, and it tolerates divergence well.
+- **sylph** computes FracMinHash containment of a reference's k=31 sketch in a
+  set of **reads**. It needs no assembly, but k=31 means containment falls off
+  quickly below roughly 90-95% ANI.
+
+So sylph runs in the same niche as kraken2 / centrifuger (screening reads),
+and it is a read-level analogue of `skani.find_closest_reference()` for
+reference selection — not a replacement for the skani path. A divergent RNA
+virus that skani would still place from an assembly may hit sylph weakly or
+not at all.
+
+### Coverage correction and the sketching rate
+
+sylph models k-mer multiplicity as a zero-inflated Poisson to correct ANI at
+low coverage; `Adjusted_ANI`, `Eff_cov` (or `True_cov` with
+`--estimate_unknown`) and `Eff_lambda` all come out of that model. Two
+consequences shape the wrapper:
+
+- **Amplicon data breaks the model.** The correction assumes random shotgun
+  sampling. Tiled-amplicon reads violate it, so `Eff_cov` and the abundances
+  are not trustworthy for amplicon protocols. Containment and `Naive_ANI`
+  remain meaningful. This matters for viral-ngs specifically, where amplicon
+  protocols are common.
+- **Small genomes have few sketched k-mers.** A 10 kb virus at `-c 100` yields
+  on the order of 100 sketched k-mers, close to sylph's
+  `--min_number_kmers` floor (default 10, hard minimum 7 contained k-mers via
+  `--min_contain`). sylph's own cookbook recommends `-c 100` for viral genomes
+  and viral read sketches, where prokaryotic genomes use `-c 200`, and
+  recommends keeping small genomes out of two-stage `.syl2db` databases.
+  `DEFAULT_C = 100` follows that; our skani viral defaults (`-c 10`-`20`) are
+  a different sketching scheme and do not transfer.
+
+**The database `-c` must be no larger than the read `-c`** (a sparser database
+cannot be compared against a denser sample sketch), and `-k` must match. sylph
+only logs an error and emits an empty table in both cases, which is
+indistinguishable from "no hits". `Sylph.validate_sketch_params()` therefore
+reads both sides' parameters with `sylph inspect` and raises before profiling.
+
+### PCR duplicates
+
+`Containment_ind` counts **distinct** reference k-mers found, reported
+literally as e.g. `48/135`, so a pile of PCR duplicates of one read cannot
+inflate containment or ANI. Multiplicity feeds only the coverage and abundance
+model. sylph has deduplicated reads internally since v0.5.0 (cuckoo filters
+since v0.5.1); `--no_dedup` turns that off and is not recommended for Illumina
+data. Because duplicates do not inflate the containment estimate, the wrapper
+is agnostic about which stage of cleanup a BAM came from, matching how kraken2
+is run on raw reads in many WDLs.
+
+### Paired and unpaired input
+
+sylph takes `-1/-2` for paired reads and `-r` for single-end reads, and its
+deduplication differs between the two, so pairing is detected rather than
+assumed: the BAM is converted with `picard SamToFastq` and the singleton
+output is compared against the read-2 output, the same heuristic
+`centrifuger.classify()` and `kma.classify()` use. Each BAM is sketched in its
+own `sylph sketch` call so paired and unpaired samples can be mixed in one
+profiling run, and `-S` sets the sample name so `Sample_file` is a stable
+identifier rather than a temporary file path.
+
+Profiling itself is a single `sylph profile` call over all sample sketches,
+which amortizes database loading; `Sylph.split_by_sample()` then writes one
+TSV per input, parallel to `--outReports`.
+
+### Output contracts
+
+`SYLPH_PROFILE_HEADER` and `SYLPH_QUERY_HEADER` are module constants (as
+`SKANI_DIST_HEADER` is in `assemble/skani.py`) so every empty case emits a
+header-only TSV rather than a zero-byte file:
+
+- no hits: sylph itself writes a header-only TSV;
+- an empty input BAM: no sketch is made, and that sample's report is
+  header-only;
+- `sylph_top_hits` with nothing passing its cutoffs: header-only.
+
+`sylph profile -u` renames `Eff_cov` to `True_cov`; `parse_profile()` accepts
+either and rejects any other unexpected or missing column instead of silently
+parsing a foreign file. `sylph query` output omits `Taxonomic_abundance`,
+`Sequence_abundance` and `kmers_reassigned`.
+
+### Kraken2-style reports are synthesized, not measured
+
+A kraken2 report's counts are per-read; sylph's natural units are abundance
+and effective coverage. `sylph_kreport` therefore **derives** counts from
+`Sequence_abundance`, rounded, with a floor of 1 per reported hit, and builds
+the report with the existing `TaxonomyDb.kraken_dfs_report()`. Those counts
+approximate reads only when the profile was produced with
+`--estimate_read_counts` (which implies `-u`, and which sylph itself describes
+as a very rough estimate: depth x genome size / mean read length). Without it
+the column is a relative abundance percentage used as a ranking weight, and
+the report should be read as relative, not as a read census.
+
+The report is input for `metagenomics.py krona --inputType kraken2` (which
+reads taxid from column 5 and magnitude from column 3) and for
+`taxlevel_summary`, which parses the same six-column indented format. It is
+**not** input for `report_merge`: that command expects kraken's *per-read*
+rows, with the query ID and taxid in columns 2 and 3, and would read a
+report's count column as a taxid.
+
+A taxid that the supplied `nodes.dmp` does not contain is folded into
+unclassified with a warning, rather than counting toward the report's
+denominator while never appearing in it.
+
+References are mapped to taxids through a two-column `seqid<TAB>taxid` file —
+the same format as a kraken2 `krakenuniq.map` or a centrifuger
+`--conversion-table` — keyed on the first token of sylph's `Contig_name`.
+sylph-tax is not used for this: it emits GTDB-style clade strings for its own
+pre-built databases, not NCBI taxids, so it cannot feed the shared
+krona/`taxlevel_summary` path. `sylph_tax` remains available separately for
+sylph-tax's own `.sylphmpa` output, and takes its metadata as an external
+input rather than downloading at runtime: sylph-tax locates the metadata
+through a config file named by `SYLPH_TAXONOMY_CONFIG`, so `--taxonomy_dir`
+writes one for the run and `--taxonomy_config` reuses an existing one. That
+config must carry a `version` field, which sylph-tax compares against its own
+and without which it refuses the file, so the running sylph-tax's version is
+recorded rather than a hardcoded one. A pre-built taxonomy name with neither
+option is rejected up front instead of failing inside sylph-tax. Hits absent from the map are counted as unclassified, with a warning.
+
+### Sample names must be unique
+
+Sample names are sylph's `-S` values, the basis of the sketch filenames, and
+the keys the per-sample split uses. Two inputs that derive the same name, such
+as `runA/s1.bam` and `runB/s1.bam`, would otherwise overwrite one another's
+sketch, profile one sample twice, and leave one requested `--outReports` path
+unwritten — a missing declared output in WDL, with no error. Duplicates are
+therefore rejected up front, before any sketching, by
+`_check_sample_names_unique()`.
+
+Because sylph names a sketch `<sample>.paired.sylsp` or `<sample>.sylsp`
+depending on pairing, and writes nothing at all for a BAM with no reads, the
+names cannot be predicted by a workflow; `sylph_sketch --outSketchPaths`
+writes a `sample<TAB>path` manifest so the sketch/profile split stays
+declarable.
+
+### Reading sketch parameters, and what it costs
+
+`sylph inspect` on a database also lists every genome it holds — IMG/VR 4.1 is
+~2.9M vOTUs — so parsing its YAML whole to read `c` and `k` would exhaust
+memory on a real database. `sketch_params()` therefore streams `sylph
+inspect`'s stdout and keeps only each entry's top-level scalars, skipping
+nested blocks such as `genome_files:` without parsing them. `inspect()` itself
+still returns the full structure for callers that want it.
+
+That bounds the memory but **not** the time: `inspect` still loads the whole
+database and serializes every genome in it, so validating before profiling
+loads a large database twice. The check is worth that on the databases we
+expect, because the failure it catches is silent, but it is not free — pass
+`--skip_param_check` to trade the check away on a very large database, and
+accept that an incompatible `-c`/`-k` pair then yields an empty table rather
+than an error.
+
+A sketch format `inspect` cannot read downgrades to a warning rather than
+refusing to profile at all; two-stage `.syl2db` databases are readable and are
+checked like any other.
+
+### A sketch's sample name cannot be changed after the fact
+
+`Sample_file` for a pre-made `.sylsp` comes from the `-S` value baked in when
+it was sketched, so `--sampleNames` cannot rename it. `_resolve_sample_names()`
+reads each sketch's recorded name and uses that as the split key, and rejects
+an explicit name that disagrees with it — otherwise the split would look for
+rows under a name sylph never wrote and fail with a confusing message after
+the profiling work was already done.
+
+### Open questions deferred to #1166
+
+Database curation, real-data evaluation and tuning of `-c`, `--min_ani` and
+the containment cutoffs are tracked in GitHub issue #1166. Until that lands:
+
+- `--min_ani` is left at sylph's own default (95 for profile, 90 for query), a
+  prokaryotic species convention that almost certainly does not suit viral
+  taxonomy;
+- `sylph_top_hits` ranks by `Adjusted_ANI` then effective coverage with no
+  cutoffs by default. The ranking function is deliberately simple and
+  provisional.
+
+There is little published precedent for sylph on viruses: the paper is a
+prokaryotic benchmark, and the pre-built IMG/VR 4.1 database (2.9M vOTUs at
+`-c 200`) is mostly phage and environmental viruses. Treat viral sensitivity
+floors as unestablished.
+
+### Design Decisions
+
+| Decision | Rationale |
+| --- | --- |
+| Validate the database/read `-c` and `-k` relationship before profiling. | sylph logs an error and writes an empty table, which otherwise looks exactly like a clean "no hits" result. |
+| Sketch each BAM in its own `sylph sketch` call, then profile all samples in one call. | Pairing and deduplication are per-sample properties; database loading is the expensive shared step. |
+| Pass `-S` sample names. | Keeps `Sample_file` a stable identifier instead of a temporary FASTQ path, which is what the per-sample split and sylph-tax output names key on. |
+| Default `-i` (individual records) on `sylph_build`. | A multi-record viral reference FASTA must be sketched per record; one file per genome is the prokaryotic-MAG assumption. |
+| Derive kreport counts from `Sequence_abundance` rather than skipping the converter. | Pipeline interoperability with krona and `taxlevel_summary` is worth more than refusing to synthesize, as long as the approximation is documented and `--estimate_read_counts` is the documented lever. |
+| Map references to taxids with a `seqid<TAB>taxid` file instead of sylph-tax. | sylph-tax emits GTDB clade strings for its own databases; the shared viral-ngs reporting path is NCBI-taxid based, and our own databases are built from NCBI references. |
+| Keep `-c 100` as the default for both genomes and reads. | sylph's viral cookbook guidance; small viral genomes yield too few sketched k-mers at `-c 200`. Tuning is #1166. |
