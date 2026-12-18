@@ -4,7 +4,7 @@
 # This provides:
 # - All core bioinformatics tools (from core image)
 # - All assembly tools (SPAdes, Flye, myloasm, MUMmer, MAFFT, skani, etc.)
-# - All classification tools (Kraken2, BLAST, BMTagger, KMC, etc.)
+# - All classification tools (Kraken2, BLAST, BMTagger, KMC, sylph, etc.)
 # - All phylogenetics tools (LoFreq, SnpEff, MUSCLE, V-Phaser2, etc.)
 #
 # Usage:
@@ -90,6 +90,8 @@ RUN python -c "from viral_ngs import read_utils, illumina; print('Core command m
     seqkit version && \
     flye --version && \
     myloasm --help > /dev/null && \
+    sylph --version && \
+    sylph-tax --help > /dev/null && \
     freebayes --version
 
 # Check the perl modules with the ENV above alone. Exec form skips the activating shell, whose
