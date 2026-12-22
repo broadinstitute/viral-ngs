@@ -20,6 +20,8 @@ google-crc32c>=1.5
 # bioconda noarch package has an overly restrictive python<3.12 constraint
 
 # Python libraries pinned to address vulnerabilities in transitive dependencies
+# Versions >=0.23.1 fix CVE-2026-144963 / GHSA-c3cf-rq9c-2hg9 (docutils LaTeX writer TeX injection)
+docutils>=0.23.1
 # Versions >=1.2.1 fix GHSA-9v8h-qqgm-4m35 (Brotli decoder out-of-bounds write)
 brotli>=1.2.1
 brotli-python>=1.2.1
