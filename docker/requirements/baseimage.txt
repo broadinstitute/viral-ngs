@@ -10,7 +10,8 @@ miniwdl>=1.11.1
 udocker>=1.3.16
 
 # Cloud CLIs
-awscli>=1.32.0
+# awscli is deliberately not installed: every conda-forge build caps docutils <0.20,
+# which blocks the docutils CVE floor below. Use the amazon/aws-cli image for S3 work.
 google-cloud-sdk>=561.0.0
 google-cloud-storage>=2.14.0
 # Fast CRC32C for gcloud storage (sliced and composite-object downloads);
