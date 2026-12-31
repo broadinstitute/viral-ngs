@@ -54,8 +54,8 @@ CHANNELS = ("conda-forge", "bioconda")
 
 # Architectures the published images are built for; see the build matrix in docker.yml.
 REQUIRED_SUBDIRS = ("linux-64", "linux-aarch64")
-# The conda env in the images is Python 3.12 (see docker/Dockerfile.baseimage).
-PYTHON_TAG = "py312"
+# The conda env in the images is Python 3.13 (see docker/Dockerfile.baseimage).
+PYTHON_TAG = "py313"
 
 # How many versions of a constraining package to walk when looking for the oldest one
 # that admits the fix version. Bounded so a package with a decade of releases doesn't
@@ -360,8 +360,8 @@ def describe_version(version, builds):
         "noarch": noarch,
         "linux_64": noarch or "linux-64" in subdirs,
         "linux_aarch64": noarch or "linux-aarch64" in subdirs,
-        "py312_linux_64": noarch or "linux-64" in py_tagged,
-        "py312_linux_aarch64": noarch or "linux-aarch64" in py_tagged,
+        f"{PYTHON_TAG}_linux_64": noarch or "linux-64" in py_tagged,
+        f"{PYTHON_TAG}_linux_aarch64": noarch or "linux-aarch64" in py_tagged,
         "arch_ok": noarch or all(s in subdirs for s in REQUIRED_SUBDIRS),
         "first_upload": uploads[0] if uploads else None,
     }

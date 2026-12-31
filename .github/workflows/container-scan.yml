@@ -1520,7 +1520,7 @@ jobs:
             - **Confidence:** <one of: version-bump | dockerfile-precedent |
               trivyignore-precedent | rebuild>
             - **Availability:** <from conda-availability.json: channel, version, subdirs —
-              e.g. "conda-forge 50.0.0, linux-64 + linux-aarch64 (py312)">
+              e.g. "conda-forge 50.0.0, linux-64 + linux-aarch64 (py313)">
             - **Coupled bumps:** <any `constrained_by` floor raises applied, or "none">
             - **Maintainer guidance:** <cite any maintainer comment you followed, or "none">
 
