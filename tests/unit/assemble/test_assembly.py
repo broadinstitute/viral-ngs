@@ -25,7 +25,7 @@ import viral_ngs.assemble.wgsim
 import viral_ngs.core.minimap2
 import viral_ngs.core.picard
 import viral_ngs.core.samtools
-from tests import TestCaseWithTmp, _CPUS, IS_ARM
+from tests import TestCaseWithTmp, _CPUS
 
 
 def makeFasta(seqs, outFasta):
@@ -455,7 +455,6 @@ class TestOrderAndOrient(TestCaseWithTmp):
             allow_incomplete_output=True)
         self.assertEqualContents(outFasta, emptyFasta)
 
-@unittest.skipIf(IS_ARM, "gap2seq requires x86-only bioconda package (not available on ARM)")
 class TestGap2Seq(TestCaseWithTmp):
     '''Test gap-filling tool Gap2Seq'''
 

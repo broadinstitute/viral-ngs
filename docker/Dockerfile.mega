@@ -28,7 +28,7 @@ ENV PERL5LIB=/opt/conda/share/sequip-lib \
     BIO_EASEL_SHARE_DIR=/opt/conda/share/perl-bio-easel
 
 # Copy requirements and dependency installation script
-COPY docker/requirements/baseimage.txt docker/requirements/core.txt docker/requirements/assemble.txt docker/requirements/assemble-x86.txt docker/requirements/freebayes.txt docker/requirements/classify.txt docker/requirements/classify-x86.txt docker/requirements/phylo.txt docker/requirements/phylo-x86.txt /tmp/requirements/
+COPY docker/requirements/baseimage.txt docker/requirements/core.txt docker/requirements/assemble.txt docker/requirements/freebayes.txt docker/requirements/classify.txt docker/requirements/classify-x86.txt docker/requirements/phylo.txt docker/requirements/phylo-x86.txt /tmp/requirements/
 COPY docker/install-conda-deps.sh /tmp/
 
 # Install main-environment conda dependencies in one resolver call; x86-only files
@@ -46,7 +46,6 @@ COPY docker/install-conda-deps.sh /tmp/
 #   - Ruby debug gem: same chain, CVE-2026-162279 / CVE-2026-162280 (remote debugger
 #     cookie bypass); remove bundled gem and install >=1.11.2
 RUN /tmp/install-conda-deps.sh /tmp/requirements/baseimage.txt /tmp/requirements/core.txt /tmp/requirements/assemble.txt /tmp/requirements/classify.txt /tmp/requirements/phylo.txt \
-    --x86-only:/tmp/requirements/assemble-x86.txt \
     --x86-only:/tmp/requirements/classify-x86.txt \
     --x86-only:/tmp/requirements/phylo-x86.txt && \
     micromamba create -y -p /opt/freebayes --file /tmp/requirements/freebayes.txt && \
