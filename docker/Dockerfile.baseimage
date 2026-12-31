@@ -3,7 +3,7 @@
 #
 # This provides a foundation with:
 # - micromamba (conda-compatible package manager)
-# - Python 3.12
+# - Python 3.13
 # - General utilities (miniwdl, udocker, cloud CLIs, etc.)
 #
 # Derivative images (core, classify, assemble, phylo) build on this.
@@ -62,7 +62,7 @@ RUN micromamba config append channels bioconda && \
     micromamba config set changeps1 no
 
 # Install Python in base environment
-RUN micromamba install -y -n base python=3.12 pip && \
+RUN micromamba install -y -n base python=3.13 pip && \
     micromamba clean --all --yes
 
 # Set up paths - include /opt/conda/bin for conda environment binaries
@@ -96,12 +96,12 @@ RUN /tmp/install-conda-deps.sh /tmp/requirements/baseimage.txt && \
     ln -s "$(python -c 'import google_crc32c, os; print(os.path.dirname(google_crc32c.__file__))')" \
         /opt/conda/share/google-cloud-sdk-*/lib/third_party/ && \
     rm -rf /opt/conda/share/google-cloud-sdk-*/platform/gsutil/third_party/urllib3/dummyserver && \
-    rm -rf /opt/conda/lib/python3.12/site-packages/docs && \
+    rm -rf /opt/conda/lib/python3.13/site-packages/docs && \
     rm -rf /tmp/requirements /tmp/install-conda-deps.sh
 
 # Install firecloud via pip instead of conda because the bioconda noarch
 # package has an overly restrictive python<3.12 constraint that prevents
-# installation on Python 3.12, even though firecloud works fine with 3.12.
+# installation on Python 3.12+, even though firecloud works fine there.
 # The PyPI version (>=0.16.39) also fixes setuptools 80 compatibility
 # (broadinstitute/fiss#200), allowing setuptools to upgrade to latest.
 # Use --no-build-isolation to let pip see conda-provided dependencies.

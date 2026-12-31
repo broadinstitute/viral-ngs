@@ -81,13 +81,13 @@ For local development with bioinformatics tools:
 
 2. **Create and activate a conda environment:**
    ```bash
-   conda create -n viral-ngs python=3.12
+   conda create -n viral-ngs python=3.13
    conda activate viral-ngs
    ```
 
    Or using micromamba (faster):
    ```bash
-   micromamba create -n viral-ngs python=3.12
+   micromamba create -n viral-ngs python=3.13
    micromamba activate viral-ngs
    ```
 
