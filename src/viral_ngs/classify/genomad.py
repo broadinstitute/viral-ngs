@@ -16,7 +16,8 @@ from builtins import super
 
 log = logging.getLogger(__name__)
 
-# Everything below is transcribed from geNomad 1.13.0 -- the column headers from
+# Everything below is transcribed from geNomad 1.13.0, and re-verified unchanged
+# in 1.15.1 -- the column headers from
 # genomad/modules/summary.py, the parameter defaults and presets from
 # genomad/cli.py, and the JSON shape from genomad/utils.py::write_execution_info.
 # We reproduce them so that an empty input still yields geNomad's normal output
@@ -24,7 +25,7 @@ log = logging.getLogger(__name__)
 # literals: neither score calibration nor --lenient-taxonomy/--full-ictv-lineage
 # changes a column. Re-verify all of this whenever the genomad version pinned in
 # docker/requirements/classify.txt changes.
-GENOMAD_OUTPUT_CONTRACT_VERSION = '1.13.0'
+GENOMAD_OUTPUT_CONTRACT_VERSION = '1.15.1'
 
 GENOMAD_VIRUS_SUMMARY_HEADER = (
     'seq_name', 'length', 'topology', 'coordinates', 'n_genes', 'genetic_code',

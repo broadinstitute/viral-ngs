@@ -243,7 +243,7 @@ def main_argparse(commands, description):
                 proposed_dir = 'tmp-%s-%s-%s-%s' % (script_name(), args.command, os.environ[e],
                                                     os.environ.get('LSB_JOBINDEX','0'))
                 break
-        tempfile.tempdir = tempfile.mkdtemp(prefix='%s-' % proposed_dir, dir=args.tmp_dir)
+        tempfile.tempdir = util_file.mkdtemp(prefix='%s-' % proposed_dir, dir=args.tmp_dir)
         log.debug("using tempDir: %s", tempfile.tempdir)
         os.environ['TMPDIR'] = tempfile.tempdir  # this is for running R
         try:

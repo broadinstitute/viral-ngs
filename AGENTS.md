@@ -432,6 +432,7 @@ build-{assemble,classify,phylo,mega}-amd64  ←→  build-{...}-arm64  (parallel
     test-{flavor} + test-{flavor}-arm64 (ARM64 tests only on PRs with docker changes)
          ↓
     deploy-to-quay (push/tag events only)
+    deploy-to-dockerhub (version tags and main only; warms mirror.gcr.io for release tags)
 ```
 
 **Test Jobs:**
@@ -489,8 +490,9 @@ The `docs.yml` workflow builds Sphinx documentation. Key points:
 
 ### Registry Strategy
 
-- **GHCR (ghcr.io)**: Primary build registry, images pushed during CI for all events including PRs
+- **GHCR (ghcr.io)**: Primary build registry, images pushed during CI for all events including same-repo PRs. **Fork PRs push nothing**: their token is read-only, so `docker.yml` (`get-version`'s `is-fork` output) builds each image to a `type=docker` tarball and hands it to downstream builds, scans and tests as a workflow artifact via `.github/actions/load-ci-image` (#1153). Their manifest jobs succeed without pushing, and SARIF uploads are skipped. Image artifacts are kept 3 days, so re-running a fork PR's test or scan jobs later than that needs "Re-run all jobs". `all-tests-pass` fails unless `paths-filter`, `get-version` and every `create-manifest-*` job succeeded, so a broken build can't show green with all tests skipped.
 - **Quay.io**: Production registry, images copied from GHCR after tests pass (push/tag events only)
+- **Docker Hub (docker.io)**: Copied from GHCR after tests pass, but only version tags (`X.Y.Z-flavor`, `X.Y-flavor`) and main's floating tags (`latest`, `<flavor>`); no branch tags, so no cleanup. Exists so Terra tasks can pull through `mirror.gcr.io` with no external IP (#1160). Docker Hub tags are **OCI image indexes** wrapping the same Docker v2 per-platform manifests (amd64 + arm64), not the Docker manifest lists that GHCR and Quay keep: through `mirror.gcr.io`, Cromwell can only resolve an OCI index's digest, and without one it turns call caching off (#1163). The deploy job builds them with `crane copy` then `crane index append`. After the copy, CI pulls each new release tag (amd64, all flavors but mega) through `mirror.gcr.io` to warm Google's cache; that step only warns on failure. Needs repo secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`.
 - Feature branch images are deleted from Quay.io when the branch is deleted (`cleanup-images.yml`, which runs `.github/scripts/quay_delete_branch_tags.py`). To clean up leftovers, run that workflow by hand with the branch name; it is a dry run unless `execute` is checked. Delete Quay tags by tag, never by digest: a digest delete removes every tag on that manifest, and branch `-baseimage` builds usually share main's and the latest release's digest.
 
 ---
@@ -575,6 +577,8 @@ Available skills:
 - **regression-testing** -- End-to-end assembly regression testing against Terra submissions
 - **dsub-batch-jobs** -- Running one-off compute jobs on GCP via dsub
 - **container-vulns** -- Container vulnerability scanning, triage, and mitigation
+- **python-upgrade-survey** -- Checking which conda dependencies have builds for newer
+  Python versions (amd64 and arm64), to refresh the Python-upgrade tracking issue
 - **claude-on-vertex-ci** -- Invoking Claude (via claude-code-action) on Vertex AI from
   GitHub Actions workflows. Covers the WIF infra in `viral-seq-ai`, how to add a new
   Claude-in-CI use case, the canonical workflow YAML pattern, and gotchas.

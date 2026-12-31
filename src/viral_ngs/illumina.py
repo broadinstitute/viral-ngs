@@ -21,7 +21,6 @@ import re
 import shutil
 import sqlite3
 import subprocess
-import tempfile
 import xml.etree.ElementTree
 from collections import Counter, defaultdict
 
@@ -2195,7 +2194,7 @@ def main_illumina_demux(args):
         extract_input = util_file.mkstempfname(
             ".txt", prefix=".".join(["barcodeData", flowcell, str(args.lane)])
         )
-        barcodes_tmpdir = tempfile.mkdtemp(prefix="extracted_barcodes-")
+        barcodes_tmpdir = util_file.mkdtemp(prefix="extracted_barcodes-")
         samples.make_barcodes_file(extract_input)
         out_metrics = (
             (args.outMetrics is None)
@@ -2606,7 +2605,7 @@ def main_common_barcodes(args):
     barcode_file = util_file.mkstempfname(
         ".txt", prefix=".".join(["barcodeData", flowcell, str(args.lane)])
     )
-    barcodes_tmpdir = tempfile.mkdtemp(prefix="extracted_barcodes-")
+    barcodes_tmpdir = util_file.mkdtemp(prefix="extracted_barcodes-")
     samples.make_barcodes_file(barcode_file)
     out_metrics = (
         (args.outMetrics is None)
