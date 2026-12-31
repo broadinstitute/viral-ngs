@@ -21,7 +21,6 @@ matplotlib>=3.9.0
 pandas>=2.0.0
 pillow>=13.0.0
 psutil>=6.1.0
-pybedtools>=0.7.10
 pysam>=0.23.0
 pyyaml>=6.0
 scipy>=1.10.0

@@ -30,7 +30,6 @@ MOCK_MODULES = [
     'Bio', 'Bio.AlignIO', 'Bio.Alphabet', 'Bio.Alphabet.IUPAC',
     'Bio.SeqIO', 'Bio.SeqIO.FastaIO', 'Bio.Data.IUPACData',
     'Bio.Seq', 'Bio.SeqRecord',
-    'pybedtools', 'pybedtools.BedTool',
     'arrow', 'zstandard', 'bz2', 'lz4', 'lz4.frame',
     'anndata',
 ]
