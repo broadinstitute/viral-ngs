@@ -147,7 +147,6 @@ viral-ngs/
 │       ├── core.txt
 │       ├── core-x86.txt        # x86-only core packages
 │       ├── assemble.txt
-│       ├── assemble-x86.txt    # x86-only assembly packages
 │       ├── classify.txt
 │       ├── classify-x86.txt    # x86-only classify packages
 │       ├── phylo.txt

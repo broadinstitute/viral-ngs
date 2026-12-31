@@ -6,7 +6,10 @@
 # FreeBayes is installed in an isolated environment; see freebayes.txt.
 
 # Assemblers and alignment tools
-# Note: gap2seq is x86-only (ARM64 build conflicts with pillow/libtiff), see assemble-x86.txt
+# Gap2Seq: fills gaps in genome assemblies using short reads. Build 7 is a single
+# Python-agnostic build with a wide htslib pin, so it now installs on ARM64 too
+# (bioconda/bioconda-recipes#74254).
+gap2seq>=3.1.1a
 mafft>=7.525
 mummer4>=4.0.1
 # Not a direct dependency (mummer4 → yaggo → ruby). Floor keeps the solver off
