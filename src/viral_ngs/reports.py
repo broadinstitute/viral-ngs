@@ -14,9 +14,9 @@ from collections import OrderedDict, defaultdict
 import csv
 import math
 import shutil
+import subprocess
 
 import pysam
-from pybedtools import BedTool
 import Bio.SeqIO
 import matplotlib
 matplotlib.use('Agg')
@@ -635,9 +635,10 @@ def plot_coverage(
     #   samtools depth -aa mapped-to-ref.with-dups.tmp.bam
     #   bedtools genomecov -ibam mapped-to-ref.with-dups.tmp.bam -d
     if not plot_only_non_duplicates:
-        bt = BedTool(bam_sorted)
-        # "d=True" is the equivalent of passing "-d" to the bedtools CLI
-        bt.genome_coverage(d=True).saveas(coverage_tsv_file)
+        # per-position depth at every reference position, duplicates included
+        with open(coverage_tsv_file, 'wt') as outf:
+            subprocess.run(['bedtools', 'genomecov', '-ibam', bam_sorted, '-d'],
+                           stdout=outf, check=True)
     else:
         samtools_tool.depth(bam_sorted, coverage_tsv_file, opts)
 
