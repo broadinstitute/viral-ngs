@@ -27,11 +27,12 @@ def kallisto_inputs():
     paths = {
         'fastq': os.path.join(base, 'SRR12340077.2.sample.fastq.gz'),
         'bam': os.path.join(util_file.get_test_input_path(), 'G5012.3.testreads.bam'),
-        'index': os.path.join(base, 'palmdb.corona.idx'),
         't2g': os.path.join(base, 'palmdb_clustered_t2g.txt'),
     }
     for p in paths.values():
         assert os.path.exists(p), f'Missing expected kallisto test input: {p}'
+    # kb is mocked in these tests, so the index is only a path that is never read.
+    paths['index'] = os.path.join(base, 'palmdb.corona.idx')
     return paths
 
 

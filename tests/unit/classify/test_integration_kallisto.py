@@ -2,7 +2,6 @@
 import argparse
 import csv
 import os
-import platform
 from pathlib import Path
 
 import anndata
@@ -12,22 +11,41 @@ from viral_ngs import metagenomics
 from viral_ngs.core import file as util_file
 from viral_ngs.core import picard
 
-# Skip all tests on ARM platforms - kallisto is x86-only in this build configuration
-IS_ARM = platform.machine() in ('arm64', 'aarch64')
-pytestmark = pytest.mark.skipif(IS_ARM, reason="kallisto requires x86-only bioconda packages (not available on ARM)")
-
 
 @pytest.fixture(scope='module')
 def kallisto_inputs():
     base = os.path.join(util_file.get_test_input_path(), 'TestKallisto')
     fastq = os.path.join(base, 'SRR12340077.2.sample.fastq.gz')
-    index = os.path.join(base, 'palmdb.corona.idx')
     t2g = os.path.join(base, 'palmdb_clustered_t2g.txt')
     ref_fasta = os.path.join(base, 'palmdb_rdrp_seqs.corona.fa')
-    for path in (fastq, index, t2g, ref_fasta):
+    for path in (fastq, t2g, ref_fasta):
         if not os.path.exists(path):
             pytest.skip(f"Required kallisto test input missing: {path}")
-    return {'fastq': fastq, 'index': index, 't2g': t2g, 'ref_fasta': ref_fasta}
+    return {'fastq': fastq, 't2g': t2g, 'ref_fasta': ref_fasta}
+
+
+@pytest.fixture(scope='module')
+def kallisto_index(tmp_path_factory, kallisto_inputs):
+    """Build the protein index from the test FASTA with the image's own kallisto.
+
+    Index files depend on how kallisto was compiled, so the tests build one
+    (about 2 seconds) instead of committing a prebuilt index.
+    """
+    workdir = tmp_path_factory.mktemp('kallisto_ref')
+    out_dir = Path(workdir) / 'ref'
+    out_dir.mkdir()
+    idx_path = out_dir / 'index.idx'
+    argv = [
+        '--index', str(idx_path),
+        '--workflow', 'custom',
+        '--kmer_len', '31',
+        '--protein',
+        '--threads', '2',
+        kallisto_inputs['ref_fasta'],
+    ]
+    _run_metagenomics(metagenomics.parser_kallisto_build, argv, cwd=str(workdir))
+    assert idx_path.exists(), f"Index not created at {idx_path}"
+    return str(idx_path)
 
 
 @pytest.fixture(scope='module')
@@ -43,12 +61,12 @@ def kallisto_bam(tmp_path_factory, kallisto_inputs):
 
 
 @pytest.fixture(scope='module')
-def kallisto_count_result(tmp_path_factory, kallisto_inputs, kallisto_bam):
+def kallisto_count_result(tmp_path_factory, kallisto_inputs, kallisto_index, kallisto_bam):
     workdir = tmp_path_factory.mktemp('kallisto_count')
     out_dir = Path(workdir) / 'counts'
     out_dir.mkdir()
     argv = [
-        '--index', kallisto_inputs['index'],
+        '--index', kallisto_index,
         '--t2g', kallisto_inputs['t2g'],
         '--kmer_len', '31',
         '--technology', 'bulk',
@@ -71,7 +89,7 @@ def kallisto_count_result(tmp_path_factory, kallisto_inputs, kallisto_bam):
 
 
 @pytest.fixture(scope='module')
-def kallisto_extract_result(tmp_path_factory, kallisto_inputs, kallisto_bam):
+def kallisto_extract_result(tmp_path_factory, kallisto_inputs, kallisto_index, kallisto_bam):
     workdir = tmp_path_factory.mktemp('kallisto_extract')
     out_dir = Path(workdir) / 'extract'
     out_dir.mkdir()
@@ -81,7 +99,7 @@ def kallisto_extract_result(tmp_path_factory, kallisto_inputs, kallisto_bam):
         'u100031,u100031,Viruses,Coronaviridae,+\n'
     )
     argv = [
-        '--index', kallisto_inputs['index'],
+        '--index', kallisto_index,
         '--t2g', kallisto_inputs['t2g'],
         '--out_dir', str(out_dir),
         '--targets', 'u100031',
@@ -101,26 +119,6 @@ def kallisto_extract_result(tmp_path_factory, kallisto_inputs, kallisto_bam):
     assert summary.exists(), f"Expected summary TSV at {summary}"
     count = util_file.count_fastq_reads(str(extracted))
     return {'workdir': Path(workdir), 'reads': extracted, 'read_hits': read_hits, 'summary': summary, 'count': count}
-
-
-@pytest.fixture(scope='module')
-def kallisto_ref_result(tmp_path_factory, kallisto_inputs):
-    workdir = tmp_path_factory.mktemp('kallisto_ref')
-    out_dir = Path(workdir) / 'ref'
-    out_dir.mkdir()
-    idx_path = out_dir / 'index.idx'
-    fasta_path = Path(kallisto_inputs['ref_fasta'])
-    argv = [
-        '--index', str(idx_path),
-        '--workflow', 'custom',
-        '--kmer_len', '31',
-        '--protein',
-        '--threads', '2',
-        str(fasta_path),
-    ]
-    _run_metagenomics(metagenomics.parser_kallisto_build, argv, cwd=str(workdir))
-    assert idx_path.exists(), f"Index not created at {idx_path}"
-    return {'workdir': Path(workdir), 'index': idx_path}
 
 
 def _run_metagenomics(parser_fn, argv, cwd=None):
@@ -208,5 +206,5 @@ def test_kallisto_extract_yields_expected_reads(kallisto_extract_result):
     assert all(int(row['SEQUENCE_LENGTH']) > 0 for row in summary_rows)
 
 
-def test_kallisto_ref_builds_index(kallisto_ref_result):
-    assert kallisto_ref_result['index'].stat().st_size > 0
+def test_kallisto_ref_builds_index(kallisto_index):
+    assert os.path.getsize(kallisto_index) > 0
