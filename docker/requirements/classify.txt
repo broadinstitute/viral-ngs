@@ -1,5 +1,5 @@
 # Metagenomic classification tools
-# Note: x86-only packages (bmtagger, kallisto) are in classify-x86.txt
+# Note: x86-only packages (bmtagger) are in classify-x86.txt
 anndata>=0.10
 blast>=2.15.0
 # CheckV 1.1.1 assumes each contig's DIAMOND hits are contiguous in DIAMOND's
@@ -23,6 +23,14 @@ duckdb>=1.1.0,<2.0
 # geNomad >=1.15 runs its neural network with ONNX Runtime instead of
 # TensorFlow/Keras, so the image no longer needs TensorFlow at all.
 genomad>=1.15.1
+# kallisto via kb-python. kb-python bundles x86-only kallisto/bustools binaries,
+# so viral_ngs.classify.kallisto points kb at these conda builds instead, which
+# exist for both architectures. Their indexes are not interchangeable with ones
+# built by kb's bundled kallisto (bioconda builds with MAX_KMER_SIZE=64), so
+# build indexes with the same image that uses them.
+kallisto>=0.52.0
+bustools>=0.45.1
+kb-python>=0.31.0
 kma>=1.4.0
 kmc>=3.2.1
 kraken2>=2.1.3

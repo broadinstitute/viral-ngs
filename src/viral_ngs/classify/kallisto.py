@@ -94,6 +94,14 @@ class Kallisto(core.Tool):
 
         cmd = command.split()
 
+        # kb-python runs its own bundled kallisto and bustools, which are x86-only.
+        # Point it at the conda builds on PATH instead, so it works on ARM64 too.
+        if cmd[1:2] and cmd[1] in self.SUBCOMMANDS:
+            for tool in ('kallisto', 'bustools'):
+                tool_path = shutil.which(tool)
+                if tool_path:
+                    cmd.extend(['--' + tool, tool_path])
+
         # Build options, handling both single values and lists
         for key, value in options.items():
             if value is None:

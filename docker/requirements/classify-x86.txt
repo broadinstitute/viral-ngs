@@ -4,8 +4,3 @@
 
 # BMTagger: Host sequence filtering tool
 bmtagger>=3.101
-
-# Kallisto: Pseudoalignment for RNA-seq
-# Kallisto's kb-python backend depends on ngs-tools -> pyseq-align which has no ARM64 build
-kallisto>=0.51.1
-kb-python>=0.29.5
